@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orbo"
+version = "0.1.0"
+description = "Universal CLI installer, updater, integrity verifier, and Gemini-powered software advisor."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "orbo contributors" }]
+keywords = ["installer", "package-manager", "cli", "appimage", "deb", "integrity", "gemini", "podman", "docker", "kubernetes"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/wakeleyresearch/orbo"
+Repository = "https://github.com/wakeleyresearch/orbo"
+
+[project.optional-dependencies]
+ai = [
+    "google-genai>=1.0",
+    "google-auth-oauthlib>=1.0",
+]
+
+[project.scripts]
+orbo = "orbo.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

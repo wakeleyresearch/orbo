@@ -1,0 +1,34 @@
+# Byte-compiled / Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+*.whl
+.venv/
+venv/
+
+# Local user config, credentials, and state (never commit)
+config.json
+credentials.json
+oauth_token.json
+client_secret*.json
+token.json
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+*.pem
+*.key
+*.stally-bak-*
+*.orbo-bak-*
+
+# OS / editor noise
+.DS_Store
+.vscode/
+.idea/
+*.swp

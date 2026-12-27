@@ -20,7 +20,7 @@ Repository = "https://github.com/wakeleyresearch/orbo"
 [project.optional-dependencies]
 ai = [
     "google-genai>=1.0",
-    "google-auth-oauthlib>=1.0",
+    "google-auth-oauthlib>=1.6.0",
 ]
 
 [project.scripts]

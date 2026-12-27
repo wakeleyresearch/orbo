@@ -821,3 +821,193 @@ def ask_gemini(
             recommendations=[],
             raw_text=raw_text,
         )
+
+
+def split_ask_queries(tokens: list[str]) -> list[str]:
+    """Split multi-query `orbo ask` arguments into individual Gemini queries.
+
+    Supports shell-friendly spaced delimiters (` / `, ` // `, ` :: `, `;`, `|`)
+    without breaking URLs (`https://...`), filesystem paths (`/usr/bin`), or
+    compound words (`CLI/TUI`, `Linux/macOS`).
+    """
+    import re
+
+    sep_tokens = {"/", "//", "::", ";", "|"}
+    groups: list[list[str]] = []
+    current: list[str] = []
+    for raw in tokens:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped in sep_tokens:
+            if current:
+                groups.append(current)
+                current = []
+            continue
+        current.append(stripped)
+    if current:
+        groups.append(current)
+
+    spaced_delim_re = re.compile(r"\s+(?://|/|::|;|\|)\s+")
+    queries: list[str] = []
+    for grp in groups:
+        joined = " ".join(grp).strip()
+        if not joined:
+            continue
+        for part in spaced_delim_re.split(joined):
+            cleaned = part.strip(" ;|").strip()
+            if cleaned:
+                queries.append(cleaned)
+    return queries
+
+
+@dataclass(slots=True)
+class DebugAnalysisResult:
+    """Structured diagnostic output from `orbo debug` (Debug with Gemini)."""
+
+    ok: bool
+    model: str
+    auth_mode: str | None = None
+    summary: str = ""
+    root_cause: str = ""
+    likely_causes: list[str] = field(default_factory=list)
+    fix_steps: list[str] = field(default_factory=list)
+    orbo_commands: list[str] = field(default_factory=list)
+    log_path: str | None = None
+    warnings: list[str] = field(default_factory=list)
+    reason: str | None = None
+    suggestion: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "model": self.model,
+            "auth_mode": self.auth_mode,
+            "summary": self.summary,
+            "root_cause": self.root_cause,
+            "likely_causes": list(self.likely_causes),
+            "fix_steps": list(self.fix_steps),
+            "orbo_commands": list(self.orbo_commands),
+            "log_path": self.log_path,
+            "warnings": list(self.warnings),
+            "reason": self.reason,
+            "suggestion": self.suggestion,
+        }
+
+
+def debug_with_gemini(
+    problem: str,
+    paths: AppPaths,
+    config: Config,
+    *,
+    registry: Any | None = None,
+    log_path: Path | None = None,
+    model_override: str | None = None,
+    post_json: HttpPostJson | None = None,
+    post_form: Callable[[str, dict[str, str]], dict[str, Any]] | None = None,
+) -> DebugAnalysisResult:
+    """Diagnose an installation/update failure or orbo issue using authenticated Gemini."""
+    from . import __version__
+    from .pathmgr import is_in_path
+    from .progress import latest_debug_log_path, read_log_tail, redact_secrets
+    from .security import has_libfuse2
+
+    primary_model = (model_override or os.environ.get("ORBO_MODEL") or config.default_model or DEFAULT_GEMINI_MODEL).strip()
+    target_log = log_path if log_path is not None else latest_debug_log_path(paths, prefer_failure=True)
+    log_excerpt = ""
+    warnings: list[str] = []
+
+    if log_path is not None and not log_path.is_file():
+        return DebugAnalysisResult(
+            ok=False,
+            model=primary_model,
+            log_path=str(log_path),
+            reason=f"Specified log file does not exist: {log_path}",
+            suggestion="Run `orbo debug --list-logs` to see retained log files.",
+        )
+
+    if target_log is not None and target_log.is_file():
+        log_excerpt = read_log_tail(target_log, max_chars=14000)
+    elif not problem.strip():
+        warnings.append("No retained install logs or recent failure log found; running general environment diagnosis.")
+
+    sys_info = system_summary_for_ai(config)
+    recent_issues: list[dict[str, Any]] = []
+    if registry is not None:
+        try:
+            for rec in registry.list_installs():
+                if rec.last_verify_status in {"FAIL", "MISSING", "WARN"}:
+                    recent_issues.append({
+                        "name": rec.name,
+                        "manager": rec.manager,
+                        "version": rec.version,
+                        "verify_status": rec.last_verify_status,
+                        "install_path": rec.install_path,
+                    })
+        except Exception:
+            pass
+
+    diag_payload: dict[str, Any] = {
+        "orbo_version": __version__,
+        "system": {
+            **sys_info,
+            "bin_dir_on_path": is_in_path(paths.bin_dir),
+            "has_libfuse2": has_libfuse2(),
+            "retain_logs": config.retain_logs,
+            "auto_add_path": config.auto_add_path,
+            "auto_update": config.auto_update,
+        },
+        "user_problem": redact_secrets(problem.strip()) if problem.strip() else "Diagnose the most recent orbo install/update log and environment.",
+        "log_file": str(target_log) if target_log else None,
+        "log_excerpt": log_excerpt,
+        "flagged_installs": recent_issues[:20],
+    }
+
+    system_instruction = (
+        "You are orbo's expert Linux installation & packaging debugger. "
+        "Analyze the provided system context, user problem description, and secret-redacted install log. "
+        "Identify the exact root cause and give clear, safe, actionable fix steps tailored to this Linux host "
+        "(respecting missing libfuse2, PATH configuration, sudo requirements, Node/Python runtime mismatches, broken symlinks, etc.). "
+        "Never recommend destructive commands (`rm -rf /`, `curl | sh` from untrusted domains, disabling SSL verification). "
+        "Respond ONLY with valid JSON matching:\n"
+        '{"summary": "one-line diagnosis", "root_cause": "concise technical root cause", '
+        '"likely_causes": ["bullet causes"], "fix_steps": ["ordered concrete fix steps"], '
+        '"orbo_commands": ["optional exact safe orbo commands the user can run"], '
+        '"warnings": ["optional caveats"]}'
+    )
+
+    resp = call_gemini_json(
+        system_instruction,
+        json.dumps(diag_payload, indent=2),
+        paths,
+        config,
+        model_override=primary_model,
+        temperature=0.1,
+        post_json=post_json,
+        post_form=post_form,
+    )
+    if not resp.ok or not isinstance(resp.data, dict):
+        return DebugAnalysisResult(
+            ok=False,
+            model=resp.model,
+            auth_mode=resp.auth_mode,
+            log_path=str(target_log) if target_log else None,
+            warnings=warnings,
+            reason=resp.reason or "Gemini debug analysis failed.",
+            suggestion=resp.suggestion or "Configure Gemini auth via `orbo auth` or inspect logs locally with `orbo debug --show`.",
+        )
+
+    data = resp.data
+    extra_warnings = [str(w).strip() for w in (data.get("warnings") or []) if str(w).strip()]
+    return DebugAnalysisResult(
+        ok=True,
+        model=resp.model,
+        auth_mode=resp.auth_mode,
+        summary=str(data.get("summary") or "").strip(),
+        root_cause=str(data.get("root_cause") or "").strip(),
+        likely_causes=[str(x).strip() for x in (data.get("likely_causes") or []) if str(x).strip()],
+        fix_steps=[str(x).strip() for x in (data.get("fix_steps") or []) if str(x).strip()],
+        orbo_commands=[str(x).strip() for x in (data.get("orbo_commands") or []) if str(x).strip()],
+        log_path=str(target_log) if target_log else None,
+        warnings=[*warnings, *extra_warnings],
+    )

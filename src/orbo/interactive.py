@@ -12,6 +12,7 @@ from .ai import (
     AskRecommendation,
     auth_status_summary,
     clear_auth,
+    debug_with_gemini,
     run_oauth_login,
     save_api_key,
 )
@@ -301,30 +302,45 @@ def run_interactive_managers_install(
     )
 
     installed_names: list[str] = []
-    for name in chosen:
-        if installer_fn is install_manager:
-            ok, msg, suggestion = install_manager(
-                str(name),
-                paths=paths,
-                config=config,
-                dry_run=dry_run,
-                no_sudo=no_sudo,
-                allow_scripts=allow_scripts,
-                confirm_prompter=confirm_cb,
-                interactive_io=live_tty,
-            )
-        else:
-            ok, msg, suggestion = installer_fn(name, dry_run=dry_run)
-        prefix = "[OK]" if ok else "[FAILED]"
-        target.write(f"{prefix} {msg}\n")
-        if not ok and suggestion:
-            target.write(f"  Suggestion: {suggestion}\n")
-        if ok:
-            installed_names.append(str(name))
-            if not dry_run:
-                config.enabled_managers[str(name)] = True
-                if str(name) in CONTAINER_MANAGERS and not config.offer_containers:
-                    config.offer_containers = True
+    from .progress import InstallSession
+
+    with InstallSession(
+        action="managers-install",
+        label=", ".join(str(n) for n in chosen),
+        paths=paths,
+        config=config,
+        total_items=len(chosen),
+        json_mode=False,
+        dry_run=dry_run,
+        quiet=(out is not None),
+    ) as session:
+        for idx, name in enumerate(chosen, start=1):
+            session.start_item(idx, len(chosen), str(name))
+            if installer_fn is install_manager:
+                ok, msg, suggestion = install_manager(
+                    str(name),
+                    paths=paths,
+                    config=config,
+                    dry_run=dry_run,
+                    no_sudo=no_sudo,
+                    allow_scripts=allow_scripts,
+                    confirm_prompter=confirm_cb,
+                    interactive_io=live_tty,
+                )
+            else:
+                ok, msg, suggestion = installer_fn(name, dry_run=dry_run)
+            session.finish_item(str(name), ok=ok, summary=msg[:80])
+            prefix = "[OK]" if ok else "[FAILED]"
+            target.write(f"{prefix} {msg}\n")
+            if not ok and suggestion:
+                target.write(f"  Suggestion: {suggestion}\n")
+            if ok:
+                installed_names.append(str(name))
+                if not dry_run:
+                    config.enabled_managers[str(name)] = True
+                    if str(name) in CONTAINER_MANAGERS and not config.offer_containers:
+                        config.offer_containers = True
+        session.finalize(ok=(len(installed_names) == len(chosen)))
     if installed_names and not dry_run and persist:
         save_config(paths, config)
     target.flush()
@@ -507,21 +523,34 @@ def run_interactive_self_install(
         and getattr(target, "isatty", lambda: False)()
     )
 
-    actions, changed = execute_self_install(
-        chosen_names,
-        paths,
-        config,
+    from .progress import InstallSession
+
+    with InstallSession(
+        action="self-install",
+        label=f"{len(chosen_names)} installers",
+        paths=paths,
+        config=config,
+        total_items=max(1, len(chosen_names)),
+        json_mode=False,
         dry_run=dry_run,
-        no_sudo=no_sudo,
-        allow_scripts=allow_scripts,
-        skip_self=skip_self,
-        persist=persist,
-        confirm_prompter=confirm_cb,
-        interactive_io=live_tty,
-        installer_fn=installer_fn,
-        action_map={c.status.name: c.action for c in overview.candidates},
-        on_action=_emit_line,
-    )
+        quiet=(out is not None),
+    ) as session:
+        actions, changed = execute_self_install(
+            chosen_names,
+            paths,
+            config,
+            dry_run=dry_run,
+            no_sudo=no_sudo,
+            allow_scripts=allow_scripts,
+            skip_self=skip_self,
+            persist=persist,
+            confirm_prompter=confirm_cb,
+            interactive_io=live_tty,
+            installer_fn=installer_fn,
+            action_map={c.status.name: c.action for c in overview.candidates},
+            on_action=_emit_line,
+        )
+        session.finalize(ok=all(a.status != "failed" for a in actions))
 
     if changed and persist and not dry_run:
         target.write(f"Saved updated installer config to {paths.config_file} (mode 0600).\n")
@@ -1639,6 +1668,12 @@ def run_interactive_config(
                 description="Optional get auto-select, untrusted guard, update audit/repair, system list, custom Gemini hooks",
             ),
             SelectOption(
+                value="debug_logs",
+                label="Debug with Gemini & log retention",
+                badge="retain on" if working.retain_logs else "retain off",
+                description="Retain install logs on disk, view logs, or diagnose issues with Gemini",
+            ),
+            SelectOption(
                 value="show",
                 label="Preview config JSON",
                 description="Display current in-memory configuration",
@@ -1831,6 +1866,17 @@ def run_interactive_config(
             ):
                 dirty = True
 
+        elif choice == "debug_logs":
+            if _edit_debug_and_logs(
+                paths,
+                working,
+                persist_immediately=False,
+                key_reader=key_reader,
+                input_fn=input_fn,
+                out=target,
+            ):
+                dirty = True
+
         elif choice == "show":
             target.write("\n" + json.dumps(working.to_dict(), indent=2) + "\n\n")
             target.flush()
@@ -1983,9 +2029,155 @@ def extract_install_target_from_rec(rec: AskRecommendation) -> str | None:
     return None
 
 
+def _edit_debug_and_logs(
+    paths: AppPaths,
+    config: Config,
+    *,
+    persist_immediately: bool = False,
+    registry: Any | None = None,
+    key_reader: KeyReader | None = None,
+    input_fn: InputFn | None = None,
+    out: TextIO | None = None,
+    debug_fn: Callable[..., Any] = debug_with_gemini,
+) -> bool:
+    """Interactive submenu for log retention and Debugging with Gemini."""
+    from .output import format_debug_result
+    from .progress import clear_retained_logs, list_retained_logs, read_log_tail
+
+    target = out if out is not None else sys.stdout
+    changed = False
+
+    while True:
+        logs = list_retained_logs(paths)
+        auth_st = auth_status_summary(paths, config)
+        auth_badge = auth_st["active_mode"] if auth_st["configured"] else "no Gemini auth"
+        options = [
+            SelectOption(
+                value="toggle_retain",
+                label=f"{'Disable' if config.retain_logs else 'Enable'} retained install & update logs",
+                badge="on" if config.retain_logs else "off",
+                description="Save secret-redacted logs under ~/.local/state/orbo/logs/ for debugging",
+            ),
+            SelectOption(
+                value="gemini_debug",
+                label="Debug with Gemini",
+                badge=str(auth_badge),
+                description="Analyze the latest failure/install log (or a problem you describe) with Gemini",
+            ),
+            SelectOption(
+                value="view_logs",
+                label="Inspect retained logs",
+                badge=f"{len(logs)} file(s)" if logs else "none",
+                description="View recent install/update logs locally",
+                disabled=len(logs) == 0,
+            ),
+            SelectOption(
+                value="clear_logs",
+                label="Clear retained logs",
+                description="Delete saved log files from disk",
+                disabled=len(logs) == 0,
+            ),
+            SelectOption(value="back", label="Done" if persist_immediately else "Back"),
+        ]
+        choice = select_one(
+            "Debug with Gemini & Log Retention",
+            options,
+            subtitle=f"retain_logs={'on' if config.retain_logs else 'off'}  •  logs={len(logs)}  •  auth={auth_badge}",
+            key_reader=key_reader,
+            input_fn=input_fn,
+            out=target,
+        )
+        if choice is None or choice == "back":
+            break
+
+        if choice == "toggle_retain":
+            config.retain_logs = not config.retain_logs
+            changed = True
+            if persist_immediately:
+                save_config(paths, config)
+            target.write(
+                f"[OK] Retained install logging is now {'ENABLED' if config.retain_logs else 'DISABLED'}.\n"
+            )
+            target.flush()
+
+        elif choice == "gemini_debug":
+            problem = prompt_text(
+                "Describe the issue to debug (leave blank to diagnose latest log)",
+                allow_empty=True,
+                input_fn=input_fn,
+                out=target,
+            )
+            if problem is None:
+                continue
+            target.write(f"\nAsking Gemini ({config.default_model}) to diagnose…\n")
+            target.flush()
+            res = debug_fn(problem, paths, config, registry=registry)
+            target.write("\n" + format_debug_result(res) + "\n\n")
+            target.flush()
+
+        elif choice == "view_logs":
+            log_opts = [
+                SelectOption(
+                    value=entry["path"],
+                    label=str(entry["name"]),
+                    badge=str(entry["kind"]),
+                    description=f"{entry['size']} bytes · {entry['mtime']}",
+                )
+                for entry in logs[:15]
+            ]
+            log_opts.append(SelectOption(value="__back__", label="Back"))
+            picked = select_one(
+                "Select a log file to inspect",
+                log_opts,
+                key_reader=key_reader,
+                input_fn=input_fn,
+                out=target,
+            )
+            if picked and picked != "__back__":
+                content = read_log_tail(Path(str(picked)), max_chars=8000)
+                target.write(f"\n--- {picked} ---\n{content}\n---\n\n")
+                target.flush()
+
+        elif choice == "clear_logs":
+            if prompt_confirm_choice(
+                f"Delete all {len(logs)} saved debug log file(s)?",
+                default=False,
+                input_fn=input_fn,
+                out=target,
+            ):
+                count = clear_retained_logs(paths)
+                target.write(f"[OK] Removed {count} log file(s).\n")
+                target.flush()
+    return changed
+
+
+def run_interactive_debug_menu(
+    paths: AppPaths,
+    config: Config,
+    *,
+    registry: Any | None = None,
+    key_reader: KeyReader | None = None,
+    input_fn: InputFn | None = None,
+    out: TextIO | None = None,
+    debug_fn: Callable[..., Any] = debug_with_gemini,
+) -> bool:
+    """Standalone interactive menu for Debug with Gemini & log retention."""
+    return _edit_debug_and_logs(
+        paths,
+        config,
+        persist_immediately=True,
+        registry=registry,
+        key_reader=key_reader,
+        input_fn=input_fn,
+        out=out,
+        debug_fn=debug_fn,
+    )
+
+
 def pick_ask_recommendations(
     recommendations: Sequence[AskRecommendation],
     *,
+    title: str | None = None,
     key_reader: KeyReader | None = None,
     input_fn: InputFn | None = None,
     out: TextIO | None = None,
@@ -2011,7 +2203,7 @@ def pick_ask_recommendations(
     if not any(not i.disabled for i in items):
         return []
     chosen = toggle_many(
-        "Select recommendations to install",
+        title or "Select recommendations to install",
         items,
         subtitle="Space to check one or more apps, Enter to install, q/Esc to skip.",
         key_reader=key_reader,
@@ -2027,6 +2219,8 @@ def pick_package_match(
     matches: Sequence[Any],
     query: str,
     *,
+    page_label: str | None = None,
+    allow_skip: bool = False,
     key_reader: KeyReader | None = None,
     input_fn: InputFn | None = None,
     out: TextIO | None = None,
@@ -2059,12 +2253,24 @@ def pick_package_match(
                 badge=" · ".join(badge_parts),
             )
         )
-    return select_one(
-        f"Confirm package to install for '{query}'",
+    if allow_skip:
+        options.append(
+            SelectOption(
+                value="__skip__",
+                label=f"Skip '{query}'",
+                description="Do not install this program and continue to the next page",
+            )
+        )
+    prefix = f"{page_label} " if page_label else ""
+    picked = select_one(
+        f"{prefix}Confirm package to install for '{query}'",
         options,
-        subtitle="Enter installs the highlighted match, ↑/↓ switches, q/Esc cancels.",
+        subtitle="Enter installs the highlighted match, ↑/↓ switches, q/Esc skips/cancels.",
         default_index=0,
         key_reader=key_reader,
         input_fn=input_fn,
         out=out,
     )
+    if picked == "__skip__":
+        return None
+    return picked

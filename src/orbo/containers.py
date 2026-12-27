@@ -13,8 +13,11 @@ from typing import Any, Callable
 
 from .config import AppPaths, Config
 from .models import InstallResult, IntegrityFinding, TrackedFile, TrackedInstall
+from .progress import get_active_session, run_logged_subprocess
 from .registry import Registry, utc_now_iso
 from .security import safe_name, sha256_file
+
+_REAL_SUBPROCESS_RUN = subprocess.run
 
 CONTAINER_RUNTIMES = ("podman", "docker", "kubernetes")
 OCI_BUILD_RUNTIMES = ("podman", "docker")
@@ -546,7 +549,10 @@ def build_or_apply_container(
                 reason="Cancelled by user before container build/apply.",
             )
 
-    proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=600)
+    if subprocess.run is _REAL_SUBPROCESS_RUN and get_active_session() is not None:
+        proc = run_logged_subprocess(cmd, timeout=600, label=chosen_runtime)
+    else:
+        proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=600)
     if proc.returncode != 0:
         err_lines = (proc.stderr or proc.stdout or "").strip().splitlines()
         detail = err_lines[-1] if err_lines else f"exit code {proc.returncode}"
@@ -560,7 +566,10 @@ def build_or_apply_container(
         )
 
     if follow_up_cmd:
-        fu = subprocess.run(follow_up_cmd, check=False, capture_output=True, text=True, timeout=180)
+        if subprocess.run is _REAL_SUBPROCESS_RUN and get_active_session() is not None:
+            fu = run_logged_subprocess(follow_up_cmd, timeout=180, label="cluster-load")
+        else:
+            fu = subprocess.run(follow_up_cmd, check=False, capture_output=True, text=True, timeout=180)
         if fu.returncode != 0:
             warnings.append(f"Image built, but loading into cluster failed: {' '.join(follow_up_cmd)}")
         else:

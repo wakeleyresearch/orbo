@@ -34,6 +34,7 @@ from .pathmgr import (
     ensure_path_entries,
     snapshot_script_bin_dirs,
 )
+from .progress import get_active_session, run_logged_subprocess
 from .registry import Registry, utc_now_iso
 from .security import (
     SecurityError,
@@ -112,7 +113,7 @@ def _sudo_prefix(no_sudo: bool = False) -> list[str] | None:
 
 
 def _run_cmd(cmd: list[str], *, timeout: int = 300) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout)
+    return run_logged_subprocess(cmd, timeout=timeout)
 
 
 def _last_error_line(proc: subprocess.CompletedProcess[str]) -> str:
@@ -133,6 +134,9 @@ def _download_file(
     dest_dir.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     max_bytes = max_mb * 1024 * 1024
+    session = get_active_session()
+    if session is not None:
+        session.set_phase("Downloading", 0.0, detail=url.rsplit("/", 1)[-1] or url)
 
     with urllib.request.urlopen(req, timeout=60) as resp:
         final_url = resp.geturl()
@@ -148,7 +152,18 @@ def _download_file(
             fname = "download.bin"
         out_path = dest_dir / fname
 
+        content_length: int | None = None
+        raw_cl = resp.headers.get("Content-Length")
+        if raw_cl:
+            try:
+                parsed_cl = int(raw_cl)
+                if parsed_cl > 0:
+                    content_length = parsed_cl
+            except ValueError:
+                pass
+
         total = 0
+        dl_start = time.monotonic()
         with out_path.open("wb") as out:
             while chunk := resp.read(256 * 1024):
                 total += len(chunk)
@@ -156,7 +171,11 @@ def _download_file(
                     out_path.unlink(missing_ok=True)
                     raise SecurityError(f"Download exceeded configured limit of {max_mb} MB.")
                 out.write(chunk)
+                if session is not None:
+                    session.update_download(total, content_length, label=fname, started_at=dl_start)
 
+    if session is not None:
+        session.set_phase("Verifying SHA-256", 0.9, detail=out_path.name)
     actual_sha = sha256_file(out_path)
     expected = expected_sha256.lower() if expected_sha256 else None
 
@@ -785,6 +804,9 @@ def _install_archive(
 
     with tempfile.TemporaryDirectory(prefix="orbo-extract-") as tmp:
         stage = Path(tmp)
+        session = get_active_session()
+        if session is not None:
+            session.set_phase("Extracting archive", 0.3, detail=src.name)
         try:
             lower = src.name.lower()
             if detected.extension == ".zip" or lower.endswith(".zip"):
@@ -2156,6 +2178,9 @@ def install_from_url(
             confirm_prompter=confirm_prompter,
         )
 
+    session = get_active_session()
+    if session is not None:
+        session.set_phase("Resolving routes", 0.1, detail=url)
     candidates, warnings = analyze_url_routes(url, config, offline=offline, exact_version=exact_version)
     if not candidates:
         is_portal_like = not parsed.path or parsed.path == "/" or any(

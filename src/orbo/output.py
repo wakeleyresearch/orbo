@@ -528,3 +528,60 @@ def format_repair_outcomes(outcomes: list[Any]) -> str:
         if out.suggestion:
             lines.append(f"    Suggestion: {out.suggestion}")
     return "\n".join(lines)
+
+
+def format_debug_result(result: Any) -> str:
+    """Format a `DebugAnalysisResult` from `orbo debug`."""
+    if not result.ok:
+        lines = [f"{red('[FAILED]')} Gemini debug analysis failed (model: {result.model})."]
+        if result.log_path:
+            lines.append(f"  Log file:   {result.log_path}")
+        if result.reason:
+            lines.append(f"  {bold('Reason:')}     {result.reason}")
+        if result.suggestion:
+            lines.append(f"  {bold('Suggestion:')} {result.suggestion}")
+        return "\n".join(lines)
+
+    lines = [bold(f"orbo debug with Gemini ({result.model} via {result.auth_mode or 'auth'}):")]
+    if result.log_path:
+        lines.append(f"  Analyzed log: {cyan(result.log_path)}")
+    if result.summary:
+        lines.append(f"\n  {bold('Summary:')}    {result.summary}")
+    if result.root_cause:
+        lines.append(f"  {bold('Root cause:')} {result.root_cause}")
+    if result.likely_causes:
+        lines.append(bold("\n  Likely causes:"))
+        for c in result.likely_causes:
+            lines.append(f"    - {c}")
+    if result.fix_steps:
+        lines.append(bold("\n  Recommended fix steps:"))
+        for idx, step in enumerate(result.fix_steps, start=1):
+            lines.append(f"    {idx}. {step}")
+    if result.orbo_commands:
+        lines.append(bold("\n  Suggested orbo commands:"))
+        for cmd in result.orbo_commands:
+            lines.append(f"    $ {green(cmd)}")
+    for w in result.warnings:
+        lines.append(f"  {yellow('Note:')} {w}")
+    return "\n".join(lines)
+
+
+def format_retained_logs(logs: list[dict[str, Any]], *, retain_enabled: bool, logs_dir: str) -> str:
+    """Format retained install/update logs overview."""
+    state = green("enabled") if retain_enabled else yellow("disabled (only last failure kept)")
+    lines = [
+        bold("orbo install & debug logs:"),
+        f"  Retain all logs: {state}",
+        f"  Logs directory:  {logs_dir}",
+    ]
+    if not logs:
+        lines.append("\n  No saved logs found yet.")
+        if not retain_enabled:
+            lines.append("  Enable full log retention with: `orbo config set retain_logs on`")
+        return "\n".join(lines)
+    lines.append(bold(f"\n  Available logs ({len(logs)}):"))
+    for idx, entry in enumerate(logs, start=1):
+        tag = yellow("[last failure]") if entry.get("kind") == "last_failure" else cyan("[retained]")
+        lines.append(f"    {idx}. {bold(str(entry['name']))} {tag}  ({entry['size']} bytes, {entry['mtime']})")
+    lines.append("\n  Diagnose with Gemini: `orbo debug`  |  View locally: `orbo debug --show`")
+    return "\n".join(lines)

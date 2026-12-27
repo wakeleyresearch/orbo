@@ -151,6 +151,7 @@ BOOL_SETTING_SPECS: tuple[tuple[str, str, str], ...] = (
     ("allow_http_download", "Allow insecure HTTP downloads", "Permit plain http:// URLs instead of requiring HTTPS (not recommended)"),
     ("offer_containers", "Offer container builds (optional)", "Offer Podman, Docker, and Kubernetes build/deploy workflows for Containerfiles, Compose, and K8s manifests"),
     ("auto_update", "Auto-update & prefer latest versions", "Resolve URLs to latest stable releases and auto-update outdated orbo-managed runtimes unless pinned"),
+    ("retain_logs", "Retain install & update logs for debugging", "Save timestamped secret-redacted logs under ~/.local/state/orbo/logs/ for `orbo debug`"),
 )
 
 CONTAINER_RUNTIME_CHOICES: tuple[tuple[str, str], ...] = (
@@ -249,6 +250,14 @@ class AppPaths:
         return self.state_dir / "backups"
 
     @property
+    def logs_dir(self) -> Path:
+        return self.state_dir / "logs"
+
+    @property
+    def last_failure_log(self) -> Path:
+        return self.state_dir / "last_failure.log"
+
+    @property
     def applications_dir(self) -> Path:
         """FreeDesktop user .desktop launcher directory (KDE/GNOME/XDG)."""
         override = os.environ.get("ORBO_APPLICATIONS_DIR")
@@ -319,6 +328,7 @@ class Config:
     verify_before_update: bool = True
     auto_add_path: bool = True
     auto_update: bool = True
+    retain_logs: bool = False
     prefer_user_scope: bool = True
     default_model: str = DEFAULT_GEMINI_MODEL
     hooks_model: str = DEFAULT_HOOKS_MODEL
@@ -369,6 +379,7 @@ class Config:
             "verify_before_update": self.verify_before_update,
             "auto_add_path": self.auto_add_path,
             "auto_update": self.auto_update,
+            "retain_logs": self.retain_logs,
             "prefer_user_scope": self.prefer_user_scope,
             "default_model": self.default_model,
             "hooks_model": self.hooks_model,
@@ -401,6 +412,8 @@ class Config:
             cfg.auto_add_path = bool(data["auto_add_path"])
         if "auto_update" in data:
             cfg.auto_update = bool(data["auto_update"])
+        if "retain_logs" in data:
+            cfg.retain_logs = bool(data["retain_logs"])
         if "prefer_user_scope" in data:
             cfg.prefer_user_scope = bool(data["prefer_user_scope"])
         if isinstance(data.get("default_model"), str) and data["default_model"].strip():

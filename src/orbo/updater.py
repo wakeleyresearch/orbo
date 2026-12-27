@@ -20,6 +20,7 @@ from .integrity import verify_install
 from .managers import _detect_orbo_source_dir
 from .models import TrackedInstall, UpdateItem
 from .pathmgr import ensure_bin_dir_in_path, ensure_manager_shell_env
+from .progress import get_active_session, run_logged_subprocess
 from .registry import Registry, utc_now_iso
 from .security import has_libfuse2
 
@@ -75,7 +76,7 @@ def _sudo_prefix(no_sudo: bool = False) -> list[str] | None:
 
 
 def _run_update_cmd(cmd: list[str]) -> tuple[bool, str]:
-    proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=300)
+    proc = run_logged_subprocess(cmd, timeout=300)
     out = (proc.stdout or proc.stderr or "").strip()
     if proc.returncode != 0:
         last = out.splitlines()[-1] if out else f"exit code {proc.returncode}"
@@ -292,10 +293,16 @@ def update_installs(
 ) -> list[UpdateItem]:
     """Run integrity verification (unless skipped) and update each target installation."""
     results: list[UpdateItem] = []
+    session = get_active_session()
+    total = len(records)
 
-    for rec in records:
+    for idx, rec in enumerate(records, start=1):
+        if session is not None:
+            session.start_item(idx, total, rec.name)
         ver_status: str | None = None
         if config.verify_before_update and not skip_verify:
+            if session is not None:
+                session.set_phase("Verifying integrity", 0.2)
             ver = verify_install(rec, config, registry, check_remote=False)
             ver_status = ver.status
             if ver.status in {"FAIL", "MISSING"}:
@@ -313,6 +320,8 @@ def update_installs(
                 )
                 if not dry_run:
                     registry.record_update(item)
+                if session is not None:
+                    session.finish_item(rec.name, ok=False, summary=f"integrity {ver_status}")
                 results.append(item)
                 continue
 
@@ -329,8 +338,13 @@ def update_installs(
                 message=f"'{rec.name}' is pinned at version {pinned_ver} (explicitly requested).",
                 suggestion=f"Run `orbo update {rec.name} --force` to unpin and upgrade to latest.",
             )
+            if session is not None:
+                session.finish_item(rec.name, ok=True, summary="pinned")
             results.append(item)
             continue
+
+        if session is not None:
+            session.set_phase(f"Updating via {rec.manager}", 0.5)
 
         if rec.install_kind in {"apt", "flatpak", "snap", "uv", "pipx", "npm", "cargo", "brew", "pixi", "node_pkg"}:
             item = _update_via_manager(rec, paths, config, dry_run=dry_run, no_sudo=no_sudo)
@@ -357,6 +371,8 @@ def update_installs(
             registry.record_update(item)
             if item.status == "updated" and rec.install_kind in {"apt", "flatpak", "snap", "uv", "pipx", "npm", "cargo", "brew", "pixi"}:
                 registry.upsert_install(rec)
+        if session is not None:
+            session.finish_item(rec.name, ok=(item.status != "failed"), summary=item.status)
         results.append(item)
     return results
 
@@ -425,7 +441,7 @@ def _fetch_orbo_latest_version(json_fetcher: JsonFetcher) -> tuple[str | None, s
 
 
 def _default_self_cmd_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=180)
+    return run_logged_subprocess(cmd, timeout=180)
 
 
 def _read_version_from_source_dir(source_dir: Path) -> str | None:

@@ -1,10 +1,18 @@
-# orbo (v2.0.0)
+# orbo (v2.0.1)
 
-Universal Linux CLI installer, package finder, group/individual & self updater, integrity verifier, optional container builder, and Gemini-powered software advisor & hook engine.
+Universal Linux CLI installer, package finder, group/individual & self updater, integrity verifier, optional container builder, and Gemini-powered software advisor, debugger & hook engine.
 
-Zero required runtime dependencies — built entirely on the Python 3.11+ standard library with interactive terminal UI menus (`orbo config`, `orbo self-install`, `orbo hooks`, `orbo managers`, `orbo auth`, `orbo containers`, `orbo get`, `orbo ask`).
+Zero required runtime dependencies — built entirely on the Python 3.11+ standard library with interactive terminal UI menus (`orbo config`, `orbo self-install`, `orbo hooks`, `orbo debug -i`, `orbo managers`, `orbo auth`, `orbo containers`, `orbo get`, `orbo ask`).
 
-> **Public & clean by default — no secrets or install history are bundled.** All configuration starts from clean defaults (see [`config.example.json`](config.example.json)). API keys, OAuth tokens, and package history are stored strictly locally at runtime under `$XDG_CONFIG_HOME/orbo/` (`chmod 0600`) and `$XDG_STATE_HOME/orbo/orbo.db`.
+> **Public & clean by default — no secrets or install history are bundled.** All configuration starts from clean defaults (see [`config.example.json`](config.example.json)). API keys, OAuth tokens, logs, and package history are stored strictly locally at runtime under `$XDG_CONFIG_HOME/orbo/` (`chmod 0600`) and `$XDG_STATE_HOME/orbo/`.
+
+## What's New in Orbo v2.0.1
+
+- **Live progress bar, ETA & rolling log on every install command:** Unified progress/ETA and live log streaming across `orbo <path|url>`, `orbo install`, `orbo get`, `orbo ask` follow-up installs, `orbo update` / `orbo update self`, `orbo managers install`, `orbo self-install`, and `orbo containers build`. Displays download speed + ETA (`Content-Length` aware), parses subprocess progress hints (`%` and `[k/n]`), tracks multi-package progress, and redacts any secrets before printing or saving logs.
+- **Optional log retention for debugging (`retain_logs`):** Toggle via `orbo config` → **Boolean settings** / **Debug with Gemini & log retention** or `orbo config set retain_logs on` to retain timestamped secret-redacted logs (`chmod 0600`, auto-rotated up to 50 logs) under `~/.local/state/orbo/logs/`. Even when disabled, the latest failure log is kept at `~/.local/state/orbo/last_failure.log` so you can debug immediately after an error.
+- **Debug with Gemini (`orbo debug`):** Analyze the latest failure or any retained log (or describe an error directly) with authenticated Gemini to pinpoint root causes and concrete fix steps (`orbo debug`, `orbo debug --list-logs`, `orbo debug --show`, `orbo debug --clear-logs`, `orbo debug -i`, or inside `orbo config` → **Debug with Gemini & log retention**).
+- **Multi-package install (`orbo get program1 program2 program3`):** Searches all requested programs in parallel, gives **each program its own selection page** (with skip support) unless the `get_auto_select` Gemini hook is enabled (which automatically picks the latest official source per program), and installs all selected packages sequentially with unified progress/ETA and logging. Also supports multi-target `orbo install <target1> <target2> ...`.
+- **Multi-query advisor (`orbo ask program1 / program 2 / program 3`):** Separate multiple natural-language software queries with ` / ` (or ` // `, ` :: `, `;`, `|`) to run independent Gemini queries concurrently, preserve query order, browse each query's recommendations on its own picker page, and install selected tools with progress/ETA and logging (without splitting URLs, filesystem paths, or terms like `CLI/TUI`).
 
 ## What's New in Orbo v2.0.0
 
@@ -60,8 +68,8 @@ uv tool install --editable . --force
 If downloading a release wheel:
 
 ```bash
-uv tool install ./orbo-2.0.0-py3-none-any.whl
-# or: pipx install ./orbo-2.0.0-py3-none-any.whl
+uv tool install ./orbo-2.0.1-py3-none-any.whl
+# or: pipx install ./orbo-2.0.1-py3-none-any.whl
 ```
 
 Verify your setup:
@@ -72,14 +80,16 @@ orbo doctor
 
 ## Quick Start
 
-### Search and install by name
+### Search and install by name (single or multiple programs)
 
 ```bash
 orbo get obsidian
+orbo get ripgrep bat fd               # multi-install: each program gets its own selection page (or auto-selects when `get_auto_select` is on)
+orbo get ripgrep bat fd --yes         # non-interactive multi-install
 orbo get marktext
 orbo get obsidian --prefer flatpak
 orbo get ripgrep --dry-run
-orbo get vlc --yes        # required in non-interactive runs
+orbo get vlc --yes                    # required in non-interactive runs
 ```
 
 ### Install from a local file or URL
@@ -169,12 +179,28 @@ orbo auth status
 orbo auth set-model gemini-4-hydrogen
 ```
 
-Then ask for recommendations:
+Then ask for recommendations (single query or multiple queries separated by ` / `):
 
 ```bash
 orbo ask "fast terminal markdown viewer for Ubuntu"
+orbo ask markdown viewer / lightweight pdf editor / modern git tui
 orbo ask --model gemini-4-hydrogen "lightweight PDF editor with Flatpak or AppImage"
 orbo ask --json "modern replacement for grep"
+```
+
+### Debug with Gemini & Install Logs (`orbo debug`)
+
+Every install/update command renders live progress, ETA, and rolling logs on stderr (silenced in `--json` mode). Enable persistent log retention or diagnose any failure with Gemini:
+
+```bash
+orbo config set retain_logs on         # retain secret-redacted logs under ~/.local/state/orbo/logs/
+orbo debug                             # diagnose the latest failure/install log & environment with Gemini
+orbo debug "npm failed with EBADENGINE"
+orbo debug --log ~/.local/state/orbo/logs/<file>.log
+orbo debug --list-logs                 # list saved logs
+orbo debug --show                      # inspect latest log locally without calling Gemini
+orbo debug --clear-logs                # delete saved logs
+orbo debug -i                          # interactive Debug with Gemini & log retention menu
 ```
 
 ### Optional Hooks & Custom Gemini-Authored Hooks (off by default)
@@ -231,6 +257,7 @@ See [`config.example.json`](config.example.json). Key defaults:
 | `verify_before_update` | `true` | Run integrity verification before `orbo update` |
 | `auto_add_path` | `true` | Automatically add missing install bin dirs / shell hooks to shell rc with backup |
 | `auto_update` | `true` | Resolve URLs to latest stable releases and auto-update outdated `orbo`-managed runtimes unless pinned |
+| `retain_logs` | `false` | Retain secret-redacted install/update logs under `~/.local/state/orbo/logs/` for debugging (latest failure is always saved to `last_failure.log`) |
 | `prefer_user_scope` | `true` | Prefer user-scope installs (e.g., Flatpak `--user`) |
 | `default_model` | `"gemini-3.5-flash-lite"` | Default Gemini model for `orbo ask` |
 | `hooks_model` | `"gemini-3.5-flash-lite"` | Lite Gemini model used by optional AI hooks |
@@ -248,7 +275,7 @@ State and config locations (overrideable with `ORBO_CONFIG_DIR`, `ORBO_DATA_DIR`
 - Config & auth: `~/.config/orbo/` (`config.json`, `credentials.json`, `oauth_token.json` — mode `0600`)
 - Managed apps/venvs: `~/.local/share/orbo/` and `~/Applications/`
 - Desktop launchers (KDE/GNOME/XDG): `~/.local/share/applications/`
-- Registry database: `~/.local/state/orbo/orbo.db`
+- Registry database & logs: `~/.local/state/orbo/orbo.db`, `~/.local/state/orbo/last_failure.log`, `~/.local/state/orbo/logs/`
 - Download/search cache: `~/.cache/orbo/`
 
 ## Development & Tests

@@ -24,6 +24,7 @@
   "prefer_user_scope": true,
   "preferred_container_runtime": "auto",
   "prompt_on_tie": true,
+  "retain_logs": false,
   "tie_break_order": [
     "apt",
     "flatpak",

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from .pathmgr import (
     is_in_path,
     prepend_process_path,
 )
+from .progress import get_active_session, run_logged_subprocess
 from .security import (
     SecurityError,
     inspect_script_preview,
@@ -846,14 +848,27 @@ def _download_to_file(url: str, dest: Path, *, max_bytes: int = 256 * 1024 * 102
     validate_url(url, allow_http=False)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     dest.parent.mkdir(parents=True, exist_ok=True)
+    session = get_active_session()
+    dl_start = time.monotonic()
     total = 0
     with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as out:
+        content_length: int | None = None
+        raw_cl = resp.headers.get("Content-Length")
+        if raw_cl:
+            try:
+                parsed_cl = int(raw_cl)
+                if parsed_cl > 0:
+                    content_length = parsed_cl
+            except ValueError:
+                pass
         while chunk := resp.read(256 * 1024):
             total += len(chunk)
             if total > max_bytes:
                 dest.unlink(missing_ok=True)
                 raise SecurityError(f"Download from {url} exceeded safety cap.")
             out.write(chunk)
+            if session is not None:
+                session.update_download(total, content_length, label=dest.name, started_at=dl_start)
     return sha256_file(dest)
 
 
@@ -1093,9 +1108,7 @@ def _run_installer_cmd(
     env: dict[str, str] | None = None,
     interactive_io: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    if interactive_io:
-        return subprocess.run(cmd, check=False, env=env, text=True)
-    return subprocess.run(cmd, check=False, env=env, capture_output=True, text=True)
+    return run_logged_subprocess(cmd, env=env, interactive_io=interactive_io)
 
 
 def _install_official_script(
@@ -1711,7 +1724,11 @@ def execute_self_install(
         key=lambda n: (order_index.get(n, 999), n),
     )
 
-    for name in ordered_names:
+    session = get_active_session()
+    total_steps = len(ordered_names)
+    for idx, name in enumerate(ordered_names, start=1):
+        if session is not None:
+            session.start_item(idx, total_steps, name)
         if name not in MANAGER_SPECS:
             _emit(
                 SelfInstallAction(
@@ -1722,6 +1739,8 @@ def execute_self_install(
                     suggestion="Run `orbo managers list` to inspect supported installers.",
                 )
             )
+            if session is not None:
+                session.finish_item(name, ok=False, summary="unknown installer")
             continue
 
         spec = MANAGER_SPECS[name]
@@ -1769,6 +1788,8 @@ def execute_self_install(
                         suggestion=fh_sug,
                     )
                 )
+            if session is not None:
+                session.finish_item(name, ok=True, summary="enabled")
             continue
 
         plan = plan_manager_install(name, paths=paths, config=config, no_sudo=no_sudo)
@@ -1804,6 +1825,8 @@ def execute_self_install(
                     suggestion=suggestion,
                 )
             )
+            if session is not None:
+                session.finish_item(name, ok=True, summary="installed")
         else:
             _emit(
                 SelfInstallAction(
@@ -1815,6 +1838,8 @@ def execute_self_install(
                     suggestion=suggestion,
                 )
             )
+            if session is not None:
+                session.finish_item(name, ok=False, summary=msg[:60])
 
     # Also ensure Flathub remote if flatpak is already installed & enabled on host
     # even when not in selected_names.

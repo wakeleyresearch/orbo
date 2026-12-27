@@ -115,6 +115,102 @@ class TestCliEndToEnd(unittest.TestCase):
         self.assertEqual(ask.returncode, 1)
         self.assertIn("GEMINI_API_KEY", ask.stdout)
 
+    def test_v201_e2e_multi_install_logs_debug_hooks_self_install_and_update_self(self) -> None:
+        # 1. Version check
+        ver = self.run_cli("--version")
+        self.assertEqual(ver.returncode, 0)
+        self.assertIn("orbo 2.0.1", ver.stdout)
+
+        # 2. Enable retain_logs via config and verify in doctor --json
+        self.assertEqual(self.run_cli("config", "set", "retain_logs", "on").returncode, 0)
+        doc = json.loads(self.run_cli("doctor", "--json").stdout)
+        self.assertTrue(doc["retain_logs"])
+
+        # 3. Multi-target `orbo install file1 file2 --json` + retained log created
+        a1 = self.root / "ToolOne-1.0.0-x86_64.AppImage"
+        a2 = self.root / "ToolTwo-2.0.0-x86_64.AppImage"
+        buf = bytearray(64)
+        buf[0:4] = b"\x7fELF"
+        buf[4] = 2
+        buf[5] = 1
+        buf[8:11] = b"AI\x02"
+        buf[18:20] = (0x3E).to_bytes(2, "little")
+        a1.write_bytes(bytes(buf) + b"one")
+        a2.write_bytes(bytes(buf) + b"two")
+
+        multi = self.run_cli("install", str(a1), str(a2), "--json")
+        self.assertEqual(multi.returncode, 0, multi.stderr + multi.stdout)
+        mj = json.loads(multi.stdout)
+        self.assertTrue(mj["ok"])
+        self.assertTrue(mj["multi"])
+        self.assertEqual(len(mj["results"]), 2)
+        self.assertEqual({r["name"] for r in mj["results"]}, {"toolone", "tooltwo"})
+
+        # 4. Verify retained log exists and can be listed, shown, and cleared via `orbo debug`
+        logs_res = self.run_cli("debug", "--list-logs", "--json")
+        self.assertEqual(logs_res.returncode, 0, logs_res.stderr)
+        logs_j = json.loads(logs_res.stdout)
+        self.assertTrue(logs_j["retain_logs"])
+        self.assertGreaterEqual(len(logs_j["logs"]), 1)
+
+        show_res = self.run_cli("debug", "--show", "--json")
+        self.assertEqual(show_res.returncode, 0, show_res.stderr)
+        self.assertIn("toolone", json.loads(show_res.stdout)["content"].lower())
+
+        # Trigger a failure and confirm last_failure.log is saved & debug without auth reports clean instructions
+        bad_file = self.root / "broken.exe"
+        bad_file.write_bytes(b"MZ")
+        fail_run = self.run_cli(str(bad_file))
+        self.assertEqual(fail_run.returncode, 1)
+        self.assertIn("orbo debug", fail_run.stdout)
+        self.assertTrue((self.root / "state" / "last_failure.log").is_file())
+
+        dbg_no_auth = self.run_cli("debug", "--json")
+        self.assertEqual(dbg_no_auth.returncode, 1)
+        dbg_j = json.loads(dbg_no_auth.stdout)
+        self.assertFalse(dbg_j["ok"])
+        self.assertTrue(
+            (dbg_j["log_path"] or "").endswith(("broken.exe-fail.log", "last_failure.log")),
+            dbg_j["log_path"],
+        )
+
+        clr = self.run_cli("debug", "--clear-logs", "--json")
+        self.assertEqual(clr.returncode, 0)
+        self.assertGreaterEqual(json.loads(clr.stdout)["removed"], 2)
+
+        # 5. Multi-ask without auth runs all split queries cleanly and returns structured multi JSON
+        m_ask = self.run_cli("ask", "markdown", "editor", "/", "pdf", "viewer", "/", "git", "tui", "--json")
+        self.assertEqual(m_ask.returncode, 1)
+        m_ask_j = json.loads(m_ask.stdout)
+        self.assertTrue(m_ask_j["multi"])
+        self.assertEqual(m_ask_j["queries"], ["markdown editor", "pdf viewer", "git tui"])
+        self.assertEqual(len(m_ask_j["results"]), 3)
+
+        # 6. `orbo self-install --dry-run --json`, `orbo update self --offline --json`, `orbo hooks status --json`, `orbo containers status --json`
+        si = self.run_cli("self-install", "--dry-run", "--json")
+        self.assertEqual(si.returncode, 0, si.stderr)
+        self.assertTrue(json.loads(si.stdout)["dry_run"])
+
+        upd_self = self.run_cli("update", "self", "--offline", "--json")
+        self.assertEqual(upd_self.returncode, 0, upd_self.stderr)
+        self.assertTrue(json.loads(upd_self.stdout)["self_update"])
+
+        hk = self.run_cli("hooks", "status", "--json")
+        self.assertEqual(hk.returncode, 0, hk.stderr)
+        hk_j = json.loads(hk.stdout)
+        self.assertTrue(all(v is False for v in hk_j["hooks"].values()))
+        self.assertEqual(hk_j["custom_hooks"], [])
+
+        cnt = self.run_cli("containers", "status", "--json")
+        self.assertEqual(cnt.returncode, 0, cnt.stderr)
+        self.assertFalse(json.loads(cnt.stdout)["offer_containers"])
+
+        # 7. Cleanly verify & remove both multi-installed apps
+        self.assertEqual(self.run_cli("verify", "--json").returncode, 0)
+        self.assertEqual(self.run_cli("remove", "toolone").returncode, 0)
+        self.assertEqual(self.run_cli("remove", "tooltwo").returncode, 0)
+        self.assertEqual(json.loads(self.run_cli("list", "--json").stdout), [])
+
 
 if __name__ == "__main__":
     unittest.main()

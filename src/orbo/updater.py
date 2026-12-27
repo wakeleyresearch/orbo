@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
+from .backups import create_backup_snapshot
 from .config import AppPaths, Config
 from .detect import JsonFetcher, analyze_url_routes, default_json_fetcher
 from .installers import install_from_url, remove_tracked_install
@@ -22,7 +23,7 @@ from .models import TrackedInstall, UpdateItem
 from .pathmgr import ensure_bin_dir_in_path, ensure_manager_shell_env
 from .progress import get_active_session, run_logged_subprocess
 from .registry import Registry, utc_now_iso
-from .security import has_libfuse2
+from .security import has_libfuse2, sudo_prefix
 
 ORBO_UPSTREAM_REPO = "wakeleyresearch/orbo"
 ORBO_UPSTREAM_URL = f"https://github.com/{ORBO_UPSTREAM_REPO}"
@@ -66,15 +67,6 @@ def resolve_update_target(registry: Registry, query: str | None) -> UpdateResolu
     return UpdateResolution(selected=[top_rec], ambiguous=[], match_note=note)
 
 
-def _sudo_prefix(no_sudo: bool = False) -> list[str] | None:
-    if os.geteuid() == 0:
-        return []
-    if no_sudo:
-        return None
-    sudo = shutil.which("sudo")
-    return [sudo] if sudo else None
-
-
 def _run_update_cmd(cmd: list[str]) -> tuple[bool, str]:
     proc = run_logged_subprocess(cmd, timeout=300)
     out = (proc.stdout or proc.stderr or "").strip()
@@ -94,7 +86,7 @@ def _update_via_manager(
 ) -> UpdateItem:
     mgr = record.manager
     pkg = record.package_name or record.name
-    prefix = _sudo_prefix(no_sudo=no_sudo)
+    prefix = sudo_prefix(no_sudo=no_sudo)
 
     if mgr == "apt":
         if prefix is None:
@@ -103,7 +95,7 @@ def _update_via_manager(
                 old_version=record.version, reason="apt upgrade requires sudo.",
                 suggestion=f"Run manually: sudo apt-get update && sudo apt-get install --only-upgrade -y {pkg}",
             )
-        cmd = [*prefix, "apt-get", "install", "--only-upgrade", "-y", pkg]
+        cmd = [*prefix, "apt-get", "install", "--only-upgrade", "-y", "--", pkg]
     elif mgr == "flatpak":
         scope = record.metadata.get("scope", "--user")
         cmd = ["flatpak", "update", scope, "-y", pkg]
@@ -264,6 +256,7 @@ def _update_from_source_url(
             old_version=record.version, reason=res.reason, suggestion=res.suggestion,
         )
     if migrating_from_appimage and res.install_id and res.install_id != record.id:
+        create_backup_snapshot(record, paths)
         new_rec = registry.get_install(res.install_id)
         protected: set[str] = set(res.bin_paths)
         if res.install_path:

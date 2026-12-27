@@ -19,6 +19,7 @@ from typing import Any, Callable
 from .config import Config
 from .managers import enabled_manager_names, resolve_manager_alias
 from .models import DetectedFile, RouteCandidate
+from .net import DEFAULT_USER_AGENT, safe_urlopen
 from .security import (
     VERSION_RE,
     arch_aliases,
@@ -30,7 +31,7 @@ from .security import (
     validate_url,
 )
 
-USER_AGENT = "orbo/2.0 (+https://github.com/wakeleyresearch/orbo)"
+USER_AGENT = DEFAULT_USER_AGENT
 
 ARCHIVE_SUFFIXES = (
     ".tar.gz",
@@ -466,14 +467,26 @@ def default_json_fetcher(url: str) -> Any:
         if token and token.strip():
             headers["Authorization"] = f"Bearer {token.strip()}"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with safe_urlopen(
+        req,
+        allow_http=False,
+        allow_file=False,
+        timeout=15,
+        allowed_auth_hosts={"api.github.com"},
+    ) as resp:
         raw = resp.read(4 * 1024 * 1024)
     return json.loads(raw.decode("utf-8", errors="replace"))
 
 
 def default_text_fetcher(url: str) -> tuple[str, str]:
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with safe_urlopen(
+        req,
+        allow_http=False,
+        allow_file=False,
+        timeout=15,
+        allowed_auth_hosts={"api.github.com"},
+    ) as resp:
         final_url = resp.geturl()
         raw = resp.read(1024 * 1024)
     return final_url, raw.decode("utf-8", errors="replace")

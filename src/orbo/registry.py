@@ -325,6 +325,82 @@ class Registry:
                 "updates": [dict(r) for r in upd_rows],
             }
 
+    def get_all_history(
+        self,
+        *,
+        install_id: str | None = None,
+        limit: int = 25,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return recent update and verification history across all (or one) tracked installs."""
+        cap = max(1, min(int(limit), 500))
+        with self._connect() as conn:
+            if install_id:
+                ver_rows = conn.execute(
+                    """
+                    SELECT v.install_id, i.name, i.manager, v.checked_at, v.status, v.findings_json
+                    FROM verification_runs v
+                    LEFT JOIN installations i ON i.id = v.install_id
+                    WHERE v.install_id = ?
+                    ORDER BY v.id DESC LIMIT ?
+                    """,
+                    (install_id, cap),
+                ).fetchall()
+                upd_rows = conn.execute(
+                    """
+                    SELECT u.install_id, i.name, i.manager, u.ran_at, u.status, u.old_version, u.new_version, u.message
+                    FROM update_history u
+                    LEFT JOIN installations i ON i.id = u.install_id
+                    WHERE u.install_id = ?
+                    ORDER BY u.id DESC LIMIT ?
+                    """,
+                    (install_id, cap),
+                ).fetchall()
+            else:
+                ver_rows = conn.execute(
+                    """
+                    SELECT v.install_id, i.name, i.manager, v.checked_at, v.status, v.findings_json
+                    FROM verification_runs v
+                    LEFT JOIN installations i ON i.id = v.install_id
+                    ORDER BY v.id DESC LIMIT ?
+                    """,
+                    (cap,),
+                ).fetchall()
+                upd_rows = conn.execute(
+                    """
+                    SELECT u.install_id, i.name, i.manager, u.ran_at, u.status, u.old_version, u.new_version, u.message
+                    FROM update_history u
+                    LEFT JOIN installations i ON i.id = u.install_id
+                    ORDER BY u.id DESC LIMIT ?
+                    """,
+                    (cap,),
+                ).fetchall()
+            return {
+                "verifications": [
+                    {
+                        "install_id": r["install_id"],
+                        "name": r["name"] or r["install_id"],
+                        "manager": r["manager"] or "",
+                        "checked_at": r["checked_at"],
+                        "status": r["status"],
+                        "findings": json.loads(r["findings_json"]),
+                    }
+                    for r in ver_rows
+                ],
+                "updates": [
+                    {
+                        "install_id": r["install_id"],
+                        "name": r["name"] or r["install_id"],
+                        "manager": r["manager"] or "",
+                        "ran_at": r["ran_at"],
+                        "status": r["status"],
+                        "old_version": r["old_version"],
+                        "new_version": r["new_version"],
+                        "message": r["message"],
+                    }
+                    for r in upd_rows
+                ],
+            }
+
     def match_installs(self, query: str) -> list[tuple[float, TrackedInstall, str]]:
         """Best-effort match a user query against tracked installations."""
         q = query.strip()

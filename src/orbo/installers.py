@@ -16,6 +16,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from .backups import create_backup_snapshot
 from .config import AppPaths, Config
 from .detect import (
     USER_AGENT,
@@ -34,6 +35,7 @@ from .pathmgr import (
     ensure_path_entries,
     snapshot_script_bin_dirs,
 )
+from .net import download_to_dir
 from .progress import get_active_session, run_logged_subprocess
 from .registry import Registry, utc_now_iso
 from .security import (
@@ -46,7 +48,9 @@ from .security import (
     safe_extract_tar,
     safe_extract_zip,
     safe_name,
+    safe_remove_managed_dir,
     sha256_file,
+    sudo_prefix,
     validate_url,
 )
 
@@ -103,15 +107,6 @@ def _maybe_ensure_path(
     return res.instructions
 
 
-def _sudo_prefix(no_sudo: bool = False) -> list[str] | None:
-    if os.geteuid() == 0:
-        return []
-    if no_sudo:
-        return None
-    sudo = shutil.which("sudo")
-    return [sudo] if sudo else None
-
-
 def _run_cmd(cmd: list[str], *, timeout: int = 300) -> subprocess.CompletedProcess[str]:
     return run_logged_subprocess(cmd, timeout=timeout)
 
@@ -130,77 +125,16 @@ def _download_file(
     expected_sha256: str | None = None,
     checksum_url: str | None = None,
 ) -> tuple[Path, str]:
-    validate_url(url, allow_http=allow_http)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    max_bytes = max_mb * 1024 * 1024
-    session = get_active_session()
-    if session is not None:
-        session.set_phase("Downloading", 0.0, detail=url.rsplit("/", 1)[-1] or url)
-
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        final_url = resp.geturl()
-        cd = resp.headers.get("Content-Disposition", "")
-        fname = ""
-        m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', cd, flags=re.IGNORECASE)
-        if m:
-            fname = urllib.parse.unquote(m.group(1).strip())
-        if not fname:
-            fname = urllib.parse.unquote(urllib.parse.urlsplit(final_url).path.rsplit("/", 1)[-1]) or "download.bin"
-        fname = fname.replace("/", "_").replace("\\", "_").replace("\x00", "")
-        if fname in {".", "..", ""}:
-            fname = "download.bin"
-        out_path = dest_dir / fname
-
-        content_length: int | None = None
-        raw_cl = resp.headers.get("Content-Length")
-        if raw_cl:
-            try:
-                parsed_cl = int(raw_cl)
-                if parsed_cl > 0:
-                    content_length = parsed_cl
-            except ValueError:
-                pass
-
-        total = 0
-        dl_start = time.monotonic()
-        with out_path.open("wb") as out:
-            while chunk := resp.read(256 * 1024):
-                total += len(chunk)
-                if total > max_bytes:
-                    out_path.unlink(missing_ok=True)
-                    raise SecurityError(f"Download exceeded configured limit of {max_mb} MB.")
-                out.write(chunk)
-                if session is not None:
-                    session.update_download(total, content_length, label=fname, started_at=dl_start)
-
-    if session is not None:
-        session.set_phase("Verifying SHA-256", 0.9, detail=out_path.name)
-    actual_sha = sha256_file(out_path)
-    expected = expected_sha256.lower() if expected_sha256 else None
-
-    if not expected and checksum_url:
-        try:
-            validate_url(checksum_url, allow_http=allow_http)
-            creq = urllib.request.Request(checksum_url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(creq, timeout=15) as cresp:
-                sums_text = cresp.read(512 * 1024).decode("utf-8", errors="replace")
-            for line in sums_text.splitlines():
-                parts = line.strip().split()
-                if len(parts) >= 2:
-                    h, target_name = parts[0].lower(), parts[-1].lstrip("*")
-                    if re.fullmatch(r"[0-9a-f]{64}", h) and Path(target_name).name == out_path.name:
-                        expected = h
-                        break
-        except (urllib.error.URLError, SecurityError, OSError):
-            pass
-
-    if expected and actual_sha != expected:
-        out_path.unlink(missing_ok=True)
-        raise SecurityError(
-            f"SHA-256 verification failed for {out_path.name}: expected {expected[:16]}..., got {actual_sha[:16]}..."
-        )
-    return out_path, actual_sha
+    return download_to_dir(
+        url,
+        dest_dir,
+        allow_http=allow_http,
+        max_bytes=max_mb * 1024 * 1024,
+        timeout=60,
+        headers={"User-Agent": USER_AGENT},
+        expected_sha256=expected_sha256,
+        checksum_url=checksum_url,
+    )
 
 
 def _upsert_record(
@@ -562,6 +496,28 @@ def _extract_appimage_no_fuse(appimage_file: Path, dest_dir: Path) -> Path | Non
         return final_run
 
 
+def _backup_existing_if_present(
+    registry: Registry,
+    paths: AppPaths,
+    *,
+    name: str,
+    manager: str,
+    package_name: str | None = None,
+) -> None:
+    """Create a rollback snapshot when overwriting an existing local/managed installation."""
+    try:
+        existing = registry.find_existing_by_identity(
+            name=name,
+            manager=manager,
+            package_name=package_name,
+        )
+        if existing is not None:
+            create_backup_snapshot(existing, paths)
+    except Exception:
+        # Backups are best-effort safety nets and must never block a valid install.
+        pass
+
+
 def _install_appimage(
     detected: DetectedFile,
     paths: AppPaths,
@@ -604,6 +560,7 @@ def _install_appimage(
             instructions=_maybe_ensure_path(paths, config, dry_run=True),
         )
 
+    _backup_existing_if_present(registry, paths, name=app_name, manager="appimage", package_name=app_name)
     paths.apps_dir.mkdir(parents=True, exist_ok=True)
     paths.bin_dir.mkdir(parents=True, exist_ok=True)
     src_sha = sha256_file(src)
@@ -734,6 +691,7 @@ def _install_binary(
             instructions=_maybe_ensure_path(paths, config, dry_run=True),
         )
 
+    _backup_existing_if_present(registry, paths, name=app_name, manager="binary", package_name=app_name)
     app_dir.mkdir(parents=True, exist_ok=True)
     src_sha = sha256_file(src)
     shutil.copy2(src, dest_file)
@@ -865,9 +823,15 @@ def _install_archive(
                 suggestion="Inspect the archive contents manually (`tar -tf` or `unzip -l`).",
             )
 
+        _backup_existing_if_present(
+            registry,
+            paths,
+            name=app_name,
+            manager=override_manager or "archive",
+            package_name=app_name,
+        )
         dest_dir = paths.managed_apps_dir / app_name
-        if dest_dir.exists():
-            shutil.rmtree(dest_dir)
+        safe_remove_managed_dir(dest_dir, paths.managed_apps_dir)
         dest_dir.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(content_root, dest_dir, symlinks=True)
 
@@ -995,7 +959,7 @@ def _install_deb(
             suggestion="Install on a Debian/Ubuntu system, or extract manually with `ar x`.",
         )
 
-    prefix = _sudo_prefix(no_sudo=no_sudo)
+    prefix = sudo_prefix(no_sudo=no_sudo)
     if prefix is None:
         return InstallResult(
             ok=False,
@@ -1074,7 +1038,7 @@ def _install_rpm(
     app_name = safe_name(name_override or detected.inferred_name)
     dnf = shutil.which("dnf")
     if dnf:
-        prefix = _sudo_prefix(no_sudo=no_sudo)
+        prefix = sudo_prefix(no_sudo=no_sudo)
         if prefix is None:
             return InstallResult(
                 ok=False,
@@ -1182,9 +1146,9 @@ def _finalize_extracted_dir(
             reason="Extracted package contained no discoverable executable binaries.",
             suggestion="Check the package contents or look for a native .deb / AppImage build.",
         )
+    _backup_existing_if_present(registry, paths, name=app_name, manager=manager, package_name=app_name)
     dest_dir = paths.managed_apps_dir / app_name
-    if dest_dir.exists():
-        shutil.rmtree(dest_dir)
+    safe_remove_managed_dir(dest_dir, paths.managed_apps_dir)
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(content_root, dest_dir, symlinks=True)
 
@@ -1265,6 +1229,7 @@ def _install_python_artifact(
         link_path = paths.bin_dir / app_name
         if dry_run:
             return InstallResult(ok=True, dry_run=True, name=app_name, manager="wheel", message=f"[dry-run] Would copy zipapp to {dest_file} and link {link_path}.")
+        _backup_existing_if_present(registry, paths, name=app_name, manager="wheel", package_name=app_name)
         dest_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dest_file)
         os.chmod(dest_file, 0o755)
@@ -1289,6 +1254,13 @@ def _install_python_artifact(
         venv_dir = paths.venvs_dir / app_name
         if dry_run:
             return InstallResult(ok=True, dry_run=True, name=app_name, manager="wheel", message=f"[dry-run] Would create isolated venv at {venv_dir} and pip install {src.name}.")
+        _backup_existing_if_present(
+            registry,
+            paths,
+            name=app_name,
+            manager="wheel",
+            package_name=detected.details.get("package_name") or app_name,
+        )
         proc_v = _run_cmd(["python3", "-m", "venv", str(venv_dir)])
         if proc_v.returncode != 0:
             return InstallResult(ok=False, name=app_name, manager="wheel", reason=_last_error_line(proc_v), suggestion="Install `uv` or `python3-venv`.")
@@ -1450,7 +1422,7 @@ def _install_snap_file(
     app_name = safe_name(name_override or detected.inferred_name)
     if not snap:
         return InstallResult(ok=False, name=app_name, manager="snap", reason="snap is not installed.", suggestion="Run `orbo managers install snap`.")
-    prefix = _sudo_prefix(no_sudo=no_sudo)
+    prefix = sudo_prefix(no_sudo=no_sudo)
     if prefix is None:
         return InstallResult(ok=False, name=app_name, manager="snap", reason="Installing a .snap requires root/sudo privileges.", suggestion=f"Run manually: sudo snap install {detected.path}")
     cmd = [*prefix, snap, "install", str(Path(detected.path).resolve())]
@@ -1899,13 +1871,13 @@ def _install_via_manager_pkg(
     pkg = route.package_name or route.target
     target_spec = route.target or pkg
     app_name = safe_name(name_override or pkg)
-    prefix = _sudo_prefix(no_sudo=no_sudo)
+    prefix = sudo_prefix(no_sudo=no_sudo)
     pinned_ver = route.metadata.get("pinned_version") or (route.version if exact_version else None)
 
     if mgr == "apt":
         if prefix is None:
             return InstallResult(ok=False, name=app_name, manager="apt", reason="apt install requires sudo.", suggestion=f"Run: sudo apt-get install -y {pkg}")
-        cmd = [*prefix, "apt-get", "install", "-y", pkg]
+        cmd = [*prefix, "apt-get", "install", "-y", "--", pkg]
     elif mgr == "flatpak":
         scope = "--user" if config.prefer_user_scope else "--system"
         cmd = ["flatpak", "install", scope, "-y", pkg]
@@ -2370,10 +2342,10 @@ def remove_tracked_install(
         registry.remove_install(record.id)
         return InstallResult(ok=True, name=record.name, manager=mgr, message=f"Removed '{record.name}' and cleaned up tracked files.")
 
-    prefix = _sudo_prefix(no_sudo=no_sudo)
+    prefix = sudo_prefix(no_sudo=no_sudo)
     cmd: list[str] | None = None
     if mgr == "apt":
-        cmd = [*prefix, "apt-get", "remove", "-y", pkg] if prefix is not None else None
+        cmd = [*prefix, "apt-get", "remove", "-y", "--", pkg] if prefix is not None else None
     elif mgr == "flatpak":
         scope = record.metadata.get("scope", "--user")
         cmd = ["flatpak", "uninstall", scope, "-y", pkg]

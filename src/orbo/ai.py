@@ -28,6 +28,7 @@ from .config import (
     atomic_write_json,
 )
 from .managers import system_summary_for_ai
+from .net import safe_urlopen
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -139,7 +140,13 @@ def _default_post_form(url: str, form_data: dict[str, str]) -> dict[str, Any]:
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with safe_urlopen(
+        req,
+        allow_http=False,
+        allow_file=False,
+        timeout=20,
+        allowed_auth_hosts={"oauth2.googleapis.com", "generativelanguage.googleapis.com"},
+    ) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -147,7 +154,13 @@ def _default_post_json(url: str, payload: dict[str, Any], headers: dict[str, str
     body = json.dumps(payload).encode("utf-8")
     req_headers = {"Content-Type": "application/json", **headers}
     req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
-    with urllib.request.urlopen(req, timeout=20) as resp:
+    with safe_urlopen(
+        req,
+        allow_http=False,
+        allow_file=False,
+        timeout=20,
+        allowed_auth_hosts={"oauth2.googleapis.com", "generativelanguage.googleapis.com"},
+    ) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 

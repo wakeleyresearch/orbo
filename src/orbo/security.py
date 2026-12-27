@@ -156,7 +156,27 @@ def has_libfuse2() -> bool:
     return False
 
 
-def validate_url(url: str, *, allow_http: bool = False) -> urllib.parse.SplitResult:
+def sudo_prefix(*, no_sudo: bool = False) -> list[str] | None:
+    """Return `['sudo']`, `[]` when root, or `None` when sudo is unavailable/disabled."""
+    if os.geteuid() == 0:
+        return []
+    if no_sudo:
+        return None
+    sudo = shutil.which("sudo")
+    return [sudo] if sudo else None
+
+
+def run_captured_cmd(cmd: list[str], timeout: int = 10) -> subprocess.CompletedProcess[str]:
+    """Run a command capturing UTF-8 text stdout/stderr without raising on non-zero exit."""
+    return subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout)
+
+
+def validate_url(
+    url: str,
+    *,
+    allow_http: bool = False,
+    allow_file: bool = True,
+) -> urllib.parse.SplitResult:
     """Validate URL scheme and basic safety rules."""
     if not url or any(ch in url for ch in ("\x00", "\r", "\n")):
         raise SecurityError("URL contains empty or control characters.")
@@ -175,9 +195,23 @@ def validate_url(url: str, *, allow_http: bool = False) -> urllib.parse.SplitRes
         if not parsed.netloc:
             raise SecurityError(f"URL is missing a host: {url}")
         return parsed
-    if scheme == "file":
+    if scheme == "file" and allow_file:
         return parsed
     raise SecurityError(f"Unsupported or unsafe URL scheme: {scheme!r}")
+
+
+def safe_remove_managed_dir(dest_dir: Path, managed_root: Path) -> None:
+    """Safely remove an existing managed app directory without following escaping symlinks."""
+    if dest_dir.is_symlink():
+        dest_dir.unlink()
+        return
+    if not dest_dir.exists():
+        return
+    resolved_dest = dest_dir.resolve()
+    resolved_root = managed_root.resolve()
+    if resolved_dest == resolved_root or not _is_within_directory(resolved_root, resolved_dest):
+        raise SecurityError(f"Refusing to remove directory outside managed root: {dest_dir}")
+    shutil.rmtree(dest_dir)
 
 
 def _is_within_directory(base: Path, target: Path) -> bool:
@@ -205,15 +239,44 @@ def _validate_member_path(member_name: str, dest: Path) -> Path:
     return dest / normalized
 
 
+def _assert_no_symlink_parent(target: Path, dest_dir: Path, member_name: str) -> None:
+    """Reject archive extraction through any already-created symlink directory."""
+    dest_resolved = dest_dir.resolve()
+    cur = target.parent
+    while True:
+        try:
+            cur.resolve().relative_to(dest_resolved)
+        except ValueError as exc:
+            raise SecurityError(f"Archive entry parent escapes destination: {member_name!r}") from exc
+        if cur == dest_dir or cur.resolve() == dest_resolved:
+            break
+        if cur.is_symlink():
+            raise SecurityError(f"Archive entry traverses symlink directory: {member_name!r}")
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+
+def _rel_parent_prefixes(normalized: str) -> tuple[str, ...]:
+    parts = Path(normalized).parts
+    prefixes: list[str] = []
+    for idx in range(1, len(parts)):
+        prefixes.append("/".join(parts[:idx]))
+    return tuple(prefixes)
+
+
 def safe_extract_tar(archive_path: Path, dest_dir: Path) -> list[Path]:
-    """Safely extract a tar archive, preventing traversal, symlink escape, and setuid."""
+    """Safely extract a tar archive, preventing traversal, symlink-chain escape, and setuid."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     extracted: list[Path] = []
     with tarfile.open(archive_path, mode="r:*") as tf:
         members = tf.getmembers()
+        symlink_paths: set[str] = set()
         # First pass: validate every member before writing anything.
         for member in members:
-            target = _validate_member_path(member.name, dest_dir)
+            norm = member.name.replace("\\", "/")
+            target = _validate_member_path(norm, dest_dir)
             if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
                 raise SecurityError(f"Archive contains disallowed special file: {member.name!r}")
             if member.issym():
@@ -223,12 +286,23 @@ def safe_extract_tar(archive_path: Path, dest_dir: Path) -> list[Path]:
                 resolved_link = (target.parent / link_target).resolve()
                 if not _is_within_directory(dest_dir, resolved_link):
                     raise SecurityError(f"Archive symlink escapes destination: {member.name!r} -> {link_target!r}")
+                symlink_paths.add(Path(norm).as_posix())
             elif member.islnk():
                 _validate_member_path(member.linkname, dest_dir)
+
+        for member in members:
+            norm = Path(member.name.replace("\\", "/")).as_posix()
+            if any(prefix in symlink_paths for prefix in _rel_parent_prefixes(norm)):
+                raise SecurityError(f"Archive entry traverses symlink path: {member.name!r}")
+            if member.islnk():
+                link_norm = Path(member.linkname.replace("\\", "/")).as_posix()
+                if link_norm in symlink_paths or any(prefix in symlink_paths for prefix in _rel_parent_prefixes(link_norm)):
+                    raise SecurityError(f"Archive hardlink references symlink path: {member.name!r} -> {member.linkname!r}")
 
         # Second pass: extract safely without preserving setuid/setgid/ownership.
         for member in members:
             target = dest_dir / member.name.replace("\\", "/")
+            _assert_no_symlink_parent(target, dest_dir, member.name)
             if member.isdir():
                 target.mkdir(parents=True, exist_ok=True)
                 continue
@@ -236,13 +310,21 @@ def safe_extract_tar(archive_path: Path, dest_dir: Path) -> list[Path]:
             if member.issym():
                 if target.exists() or target.is_symlink():
                     target.unlink()
+                resolved_link = (target.parent.resolve() / member.linkname.replace("\\", "/")).resolve()
+                if not _is_within_directory(dest_dir, resolved_link):
+                    raise SecurityError(f"Archive symlink escapes destination: {member.name!r} -> {member.linkname!r}")
                 os.symlink(member.linkname, target)
                 extracted.append(target)
             elif member.islnk():
                 link_src = dest_dir / member.linkname.replace("\\", "/")
+                _assert_no_symlink_parent(link_src, dest_dir, member.linkname)
+                if link_src.is_symlink():
+                    raise SecurityError(f"Archive hardlink targets symlink: {member.name!r} -> {member.linkname!r}")
                 if target.exists() or target.is_symlink():
                     target.unlink()
                 if link_src.exists():
+                    if not _is_within_directory(dest_dir, link_src):
+                        raise SecurityError(f"Archive hardlink source escapes destination: {member.linkname!r}")
                     os.link(link_src, target)
                     extracted.append(target)
             elif member.isfile():
@@ -260,33 +342,45 @@ def safe_extract_tar(archive_path: Path, dest_dir: Path) -> list[Path]:
 
 
 def safe_extract_zip(archive_path: Path, dest_dir: Path) -> list[Path]:
-    """Safely extract a zip archive, preventing zip-slip, symlink escape, and setuid."""
+    """Safely extract a zip archive, preventing zip-slip, symlink-chain escape, and setuid."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     extracted: list[Path] = []
     with zipfile.ZipFile(archive_path, mode="r") as zf:
         infos = zf.infolist()
+        symlink_paths: set[str] = set()
         for info in infos:
-            _validate_member_path(info.filename, dest_dir)
+            norm = info.filename.replace("\\", "/")
+            _validate_member_path(norm, dest_dir)
             unix_mode = (info.external_attr >> 16) & 0xFFFF
             if stat.S_ISLNK(unix_mode):
                 link_target = zf.read(info).decode("utf-8", errors="strict")
                 if link_target.startswith("/") or "\x00" in link_target:
                     raise SecurityError(f"Zip contains unsafe absolute symlink: {info.filename!r}")
-                target = dest_dir / info.filename.replace("\\", "/")
+                target = dest_dir / norm
                 resolved = (target.parent / link_target).resolve()
                 if not _is_within_directory(dest_dir, resolved):
                     raise SecurityError(f"Zip symlink escapes destination: {info.filename!r} -> {link_target!r}")
+                symlink_paths.add(Path(norm).as_posix())
+
+        for info in infos:
+            norm = Path(info.filename.replace("\\", "/")).as_posix()
+            if any(prefix in symlink_paths for prefix in _rel_parent_prefixes(norm)):
+                raise SecurityError(f"Zip entry traverses symlink path: {info.filename!r}")
 
         for info in infos:
             name = info.filename.replace("\\", "/")
-            if name.endswith("/"):
-                (dest_dir / name).mkdir(parents=True, exist_ok=True)
-                continue
             target = dest_dir / name
+            _assert_no_symlink_parent(target, dest_dir, info.filename)
+            if name.endswith("/"):
+                target.mkdir(parents=True, exist_ok=True)
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             unix_mode = (info.external_attr >> 16) & 0xFFFF
             if stat.S_ISLNK(unix_mode):
                 link_target = zf.read(info).decode("utf-8")
+                resolved = (target.parent.resolve() / link_target.replace("\\", "/")).resolve()
+                if not _is_within_directory(dest_dir, resolved):
+                    raise SecurityError(f"Zip symlink escapes destination: {info.filename!r} -> {link_target!r}")
                 if target.exists() or target.is_symlink():
                     target.unlink()
                 os.symlink(link_target, target)
@@ -387,3 +481,12 @@ def inspect_script_preview(path: Path, max_lines: int = 18) -> tuple[list[str], 
             findings.append(description)
             seen.add(description)
     return preview, findings
+
+
+# Lazy re-export to preserve backwards-compatible imports without a cycle with net.py.
+def __getattr__(name: str):
+    if name in {"SafeRedirectHandler", "safe_urlopen"}:
+        from . import net
+
+        return getattr(net, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

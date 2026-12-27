@@ -1,5 +1,7 @@
 # orbo (v2.0.1)
 
+[![CodeQL Advanced](https://github.com/wakeleyresearch/orbo/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/wakeleyresearch/orbo/actions/workflows/codeql.yml)
+
 Universal Linux CLI installer, package finder, group/individual & self updater, integrity verifier, optional container builder, and Gemini-powered software advisor, debugger & hook engine.
 
 Zero required runtime dependencies — built entirely on the Python 3.11+ standard library with interactive terminal UI menus (`orbo config`, `orbo self-install`, `orbo hooks`, `orbo debug -i`, `orbo managers`, `orbo auth`, `orbo containers`, `orbo get`, `orbo ask`).
@@ -295,3 +297,4 @@ uv build
 - On Ubuntu 24.04+/26.04+ (where `fuse3` is installed without `libfuse.so.2`), `orbo` automatically prefers portable Linux tarballs over AppImages when available, or extracts Type 2 AppImages via `--appimage-extract` with zero FUSE2 or sudo requirements. If you still want kernel FUSE2 mounting for third-party AppImages, install `sudo apt-get install -y libfuse2t64`.
 - To raise GitHub API rate limits during `orbo get` searches, export `GITHUB_TOKEN` or `GH_TOKEN`.
 - Licensed under the [MIT License](LICENSE).
+- Security reporting: [`SECURITY.md`](SECURITY.md) | CI troubleshooting: [`docs/CI_TROUBLESHOOTING.md`](docs/CI_TROUBLESHOOTING.md) | Harness compatibility: [`docs/HARNESS_COMPATIBILITY.md`](docs/HARNESS_COMPATIBILITY.md) | Reference corpora: [`tests/fixtures/README.md`](tests/fixtures/README.md)

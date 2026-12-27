@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "corpus": "orbo-ci-failure-modes",
+  "description": "Reference failure modes and remediation steps for GitHub Actions, CodeQL, Dependabot, ruleset, and unittest workflows.",
+  "doc": "docs/CI_TROUBLESHOOTING.md",
+  "cases": [
+    {
+      "id": "unsigned-commit-rejected",
+      "workflow": "Protect main ruleset",
+      "symptom": "Commits must have verified signatures",
+      "category": "ruleset",
+      "root_cause": "Local git commit was created without SSH or GPG signing while required_signatures is active.",
+      "remediation": "Enable SSH/GPG commit signing and re-sign commits before pushing or merging via PR."
+    },
+    {
+      "id": "strict-check-branch-behind",
+      "workflow": "Protect main ruleset",
+      "symptom": "Required status check expected on up-to-date branch",
+      "category": "ruleset",
+      "root_cause": "PR branch is behind main while strict_required_status_checks_policy is true.",
+      "remediation": "Update/rebase the PR branch onto origin/main so CodeQL and Tests re-run."
+    },
+    {
+      "id": "codeql-subprocess-or-archive-alert",
+      "workflow": ".github/workflows/codeql.yml",
+      "symptom": "Analyze (python) reports security-extended alert under src/orbo/",
+      "category": "security",
+      "root_cause": "Unvalidated URL, archive extraction path, or unsafe shell invocation.",
+      "remediation": "Route through validate_url(), safe_extract_tar()/safe_extract_zip(), and run_logged_subprocess()."
+    },
+    {
+      "id": "codeql-actions-permissions-alert",
+      "workflow": ".github/workflows/codeql.yml",
+      "symptom": "Analyze (actions) flags overly broad workflow permissions or untrusted script interpolation",
+      "category": "security",
+      "root_cause": "Missing top-level permissions: {} or direct ${{ github.event.* }} interpolation inside run blocks.",
+      "remediation": "Set top-level permissions: {}, restrict job permissions, and pass event values through env."
+    },
+    {
+      "id": "config-example-drift",
+      "workflow": ".github/workflows/tests.yml",
+      "symptom": "AssertionError: config.example.json drift",
+      "category": "tests",
+      "root_cause": "Config() defaults changed without updating config.example.json.",
+      "remediation": "Update config.example.json to match Config().to_dict() with all hooks disabled by default."
+    },
+    {
+      "id": "python314-unclosed-sqlite",
+      "workflow": ".github/workflows/tests.yml",
+      "symptom": "ResourceWarning: unclosed database in <sqlite3.Connection>",
+      "category": "tests",
+      "root_cause": "SQLite connection used via `with conn:` without closing the connection.",
+      "remediation": "Use Registry._connect() contextmanager that commits/rolls back and calls conn.close()."
+    },
+    {
+      "id": "dependabot-optional-ai-bump",
+      "workflow": ".github/dependabot.yml",
+      "symptom": "Dependabot opens PR bumping setuptools, google-genai, or google-auth-oauthlib",
+      "category": "dependencies",
+      "root_cause": "pyproject.toml uses open-ended >= bounds with versioning-strategy: increase.",
+      "remediation": "Ensure core runtime dependencies remains [], verify unittest passes, and merge grouped minor/patch PRs."
+    }
+  ]
+}

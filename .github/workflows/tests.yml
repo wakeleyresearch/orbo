@@ -1,0 +1,60 @@
+name: "Tests"
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  unittest:
+    name: Python ${{ matrix.python-version }} (unittest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: [ "3.11", "3.12", "3.13", "3.14" ]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Byte-compile source and tests
+        run: python3 -m compileall -q src tests
+
+      - name: Verify config.example.json matches Config() defaults
+        env:
+          PYTHONPATH: src
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from orbo.config import Config
+
+          example = json.loads(Path("config.example.json").read_text(encoding="utf-8"))
+          defaults = Config().to_dict()
+          assert example == defaults, f"config.example.json drift:\n{example}\nvs\n{defaults}"
+          PY
+
+      - name: Run unit and E2E test suite
+        env:
+          NO_COLOR: "1"
+        run: python3 -W default -m unittest discover -s tests -v

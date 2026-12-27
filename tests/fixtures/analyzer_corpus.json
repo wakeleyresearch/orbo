@@ -1,0 +1,157 @@
+{
+  "schema_version": 1,
+  "corpus": "orbo-deep-analyzer-golden",
+  "description": "Executable golden cases for orbo.detect.analyze_url_routes and orbo.hooks.inspect_command_risks.",
+  "url_route_cases": [
+    {
+      "id": "flathub-direct",
+      "url": "https://flathub.org/apps/md.obsidian.Obsidian",
+      "enabled": ["flatpak", "apt", "appimage"],
+      "exact_version": false,
+      "has_libfuse2": true,
+      "expected_top_manager": "flatpak",
+      "expected_package": "md.obsidian.Obsidian",
+      "expected_version": null,
+      "expected_warning_contains": null
+    },
+    {
+      "id": "github-no-fuse2-prefers-tarball",
+      "url": "https://github.com/marktext/marktext",
+      "enabled": ["appimage", "archive"],
+      "exact_version": false,
+      "has_libfuse2": false,
+      "mock_json": {
+        "https://api.github.com/repos/marktext/marktext/releases/latest": {
+          "tag_name": "v0.24.0",
+          "assets": [
+            {
+              "name": "marktext-linux-0.24.0.AppImage",
+              "browser_download_url": "https://github.com/marktext/marktext/releases/download/v0.24.0/marktext-linux-0.24.0.AppImage"
+            },
+            {
+              "name": "marktext-linux-0.24.0.tar.gz",
+              "browser_download_url": "https://github.com/marktext/marktext/releases/download/v0.24.0/marktext-linux-0.24.0.tar.gz"
+            },
+            {
+              "name": "marktext-linux-arm64-0.24.0.tar.gz",
+              "browser_download_url": "https://github.com/marktext/marktext/releases/download/v0.24.0/marktext-linux-arm64-0.24.0.tar.gz"
+            }
+          ]
+        }
+      },
+      "expected_top_manager": "archive",
+      "expected_package": "marktext",
+      "expected_version": "0.24.0",
+      "expected_warning_contains": null
+    },
+    {
+      "id": "github-with-fuse2-prefers-appimage",
+      "url": "https://github.com/marktext/marktext",
+      "enabled": ["appimage", "archive"],
+      "exact_version": false,
+      "has_libfuse2": true,
+      "mock_json": {
+        "https://api.github.com/repos/marktext/marktext/releases/latest": {
+          "tag_name": "v0.24.0",
+          "assets": [
+            {
+              "name": "marktext-linux-0.24.0.AppImage",
+              "browser_download_url": "https://github.com/marktext/marktext/releases/download/v0.24.0/marktext-linux-0.24.0.AppImage"
+            },
+            {
+              "name": "marktext-linux-0.24.0.tar.gz",
+              "browser_download_url": "https://github.com/marktext/marktext/releases/download/v0.24.0/marktext-linux-0.24.0.tar.gz"
+            }
+          ]
+        }
+      },
+      "expected_top_manager": "appimage",
+      "expected_package": "marktext",
+      "expected_version": "0.24.0",
+      "expected_warning_contains": null
+    },
+    {
+      "id": "nodejs-skips-prerelease-by-default",
+      "url": "https://nodejs.org/dist/v20.11.0/node-v20.11.0-linux-x64.tar.xz",
+      "enabled": ["archive"],
+      "exact_version": false,
+      "has_libfuse2": true,
+      "mock_json": {
+        "https://nodejs.org/dist/index.json": [
+          {"version": "v27.0.0-alpha.0", "files": ["linux-x64"], "lts": false},
+          {"version": "v26.15.1", "files": ["linux-x64"], "lts": false},
+          {"version": "v24.12.0", "files": ["linux-x64"], "lts": "Krypton"}
+        ]
+      },
+      "expected_top_manager": "archive",
+      "expected_package": "node",
+      "expected_version": "26.15.1",
+      "expected_warning_contains": "v26.15.1"
+    },
+    {
+      "id": "nodejs-honors-exact-version-pin",
+      "url": "https://nodejs.org/dist/v20.11.0/node-v20.11.0-linux-x64.tar.xz",
+      "enabled": ["archive"],
+      "exact_version": true,
+      "has_libfuse2": true,
+      "expected_top_manager": "archive",
+      "expected_package": "node",
+      "expected_version": "20.11.0",
+      "expected_warning_contains": null
+    },
+    {
+      "id": "github-release-url-floats-to-latest",
+      "url": "https://github.com/org/demo/releases/download/v1.0.0/demo_1.0.0_amd64.deb",
+      "enabled": ["deb", "appimage"],
+      "exact_version": false,
+      "has_libfuse2": true,
+      "mock_json": {
+        "https://api.github.com/repos/org/demo/releases/latest": {
+          "tag_name": "v2.3.0",
+          "assets": [
+            {
+              "name": "demo_2.3.0_amd64.deb",
+              "browser_download_url": "https://github.com/org/demo/releases/download/v2.3.0/demo_2.3.0_amd64.deb"
+            }
+          ]
+        }
+      },
+      "expected_top_manager": "deb",
+      "expected_package": "demo",
+      "expected_version": "2.3.0",
+      "expected_warning_contains": "v2.3.0"
+    }
+  ],
+  "command_risk_cases": [
+    {
+      "id": "curl-pipe-sh",
+      "command": "curl -fsSL https://example.invalid/install.sh | sh",
+      "expect_flagged": true,
+      "expected_substring": "pipes remote code"
+    },
+    {
+      "id": "destructive-rm-root",
+      "command": "sudo rm -rf /",
+      "expect_flagged": true,
+      "expected_substring": "rm -rf"
+    },
+    {
+      "id": "setuid-chmod",
+      "command": "chmod 4755 /usr/local/bin/tool",
+      "expect_flagged": true,
+      "expected_substring": "setuid"
+    },
+    {
+      "id": "dynamic-eval",
+      "command": "eval \"$(cat payload.sh)\"",
+      "expect_flagged": true,
+      "expected_substring": "eval"
+    },
+    {
+      "id": "safe-log-append",
+      "command": "printf '%s %s\\n' \"$ORBO_HOOK_EVENT\" \"$ORBO_HOOK_TARGET\" >> ~/orbo.log",
+      "expect_flagged": false,
+      "expected_substring": null
+    }
+  ]
+}

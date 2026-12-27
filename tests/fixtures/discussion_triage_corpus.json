@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "corpus": "orbo-discussion-triage-reference",
+  "description": "Reference public discussion/issue classifications for orbo.",
+  "allowed_classifications": ["informational", "answered", "no-response"],
+  "cases": [
+    {
+      "id": "appimage-missing-libfuse2",
+      "title": "AppImage fails to launch on Ubuntu 24.04/26.04 without libfuse2",
+      "expected_classification": "answered",
+      "summary": "Orbo v2.0.0+ checks libfuse.so.2, prefers Linux tarballs when both ship, and extracts Type 2 AppImages via --appimage-extract without sudo or FUSE2."
+    },
+    {
+      "id": "gemini-auth-setup-question",
+      "title": "How do I authenticate orbo ask without setting an env var?",
+      "expected_classification": "answered",
+      "summary": "Use `orbo auth set-key`, `orbo auth login --client-secrets <file>`, or `gcloud auth application-default login`."
+    },
+    {
+      "id": "enterprise-login-gated-app",
+      "title": "Why does orbo ask mark CrowdStrike Falcon as manual download?",
+      "expected_classification": "informational",
+      "summary": "Login-gated/commercial vendor portals cannot be downloaded directly; download the installer manually and pass the local path to `orbo <file>`."
+    },
+    {
+      "id": "custom-llm-provider-roadmap",
+      "title": "Will wakeleyresearch/orbo add other default LLM providers?",
+      "expected_classification": "informational",
+      "summary": "Gemini remains the single default in this repository, while MIT licensing encourages forks to add custom agent/provider support."
+    },
+    {
+      "id": "empty-bump-comment",
+      "title": "bump",
+      "expected_classification": "no-response",
+      "summary": "Contentless bump with no reproduction details, logs, or question."
+    },
+    {
+      "id": "stale-thanks-reply",
+      "title": "Thanks, fixed after running orbo self-install",
+      "expected_classification": "no-response",
+      "summary": "Closing acknowledgement requiring no further maintainer action."
+    }
+  ]
+}

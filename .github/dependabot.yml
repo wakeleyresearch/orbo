@@ -1,6 +1,7 @@
 # Dependabot configuration for orbo
 # Monitors build-system (`setuptools`) and optional AI (`google-genai`, `google-auth-oauthlib`)
-# dependencies declared in pyproject.toml (core runtime has zero third-party dependencies).
+# dependencies declared in pyproject.toml (core runtime has zero third-party dependencies),
+# plus GitHub Actions workflows under .github/workflows/.
 #
 # Docs: https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
 
@@ -27,21 +28,20 @@ updates:
       prefix: "deps"
       include: "scope"
 
-  # Uncomment once .github/workflows/ is added to the repository:
-  # - package-ecosystem: "github-actions"
-  #   directory: "/"
-  #   schedule:
-  #     interval: "weekly"
-  #     day: "monday"
-  #     time: "09:00"
-  #     timezone: "America/New_York"
-  #   open-pull-requests-limit: 5
-  #   groups:
-  #     github-actions:
-  #       patterns:
-  #         - "*"
-  #   labels:
-  #     - "dependencies"
-  #     - "ci"
-  #   commit-message:
-  #     prefix: "ci"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+    labels:
+      - "dependencies"
+      - "ci"
+    commit-message:
+      prefix: "ci"

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "corpus": "orbo-harness-compatibility",
-  "description": "Honest compatibility matrix: Gemini is the single built-in default AI provider; external harnesses are not bundled as adapters and integrate cleanly via orbo's --json CLI contract.",
+  "description": "Honest compatibility matrix: Gemini is the single built-in default AI provider; external harnesses are not bundled as adapters and can integrate through supported, subcommand-specific --json CLI options.",
   "default_ai_provider": "gemini",
   "default_model_prefix": "gemini-",
   "requires_third_party_runtime_deps": false,
@@ -23,7 +23,7 @@
       "is_default_provider": false,
       "cli_compatible": true,
       "flags": ["--json", "--dry-run", "--yes", "--no-prompt", "--no-hooks"],
-      "notes": "Suppresses ANSI/progress on stderr when --json is passed."
+      "notes": "Flag support is subcommand-specific; hooks JSON output is supported only for status and create (including aliases)."
     },
     {
       "id": "claude",

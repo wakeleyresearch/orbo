@@ -1,10 +1,15 @@
-# orbo (v2.1.0)
+# orbo (v2.1.1)
 
 Universal Linux CLI installer, package finder, group/individual & self updater, integrity verifier, rollback/history/bundle manager, optional container builder, and Gemini-powered software advisor, debugger & hook engine.
 
 Zero required runtime dependencies — built entirely on the Python 3.11+ standard library with interactive terminal UI menus (`orbo config`, `orbo self-install`, `orbo hooks`, `orbo debug -i`, `orbo managers`, `orbo auth`, `orbo containers`, `orbo get`, `orbo ask`).
 
 > **Public & clean by default — no secrets or install history are bundled.** All configuration starts from clean defaults (see [`config.example.json`](config.example.json)). API keys, OAuth tokens, logs, and package history are stored strictly locally at runtime under `$XDG_CONFIG_HOME/orbo/` (`chmod 0600`) and `$XDG_STATE_HOME/orbo/`.
+
+## What's New in Orbo v2.1.1
+
+- **CodeQL security hardening:** Refactored Google OAuth browser sign-in (`src/orbo/ai.py`, `src/orbo/cli_commands/manage.py`) to return static status codes mapped via `describe_signin_error()` so `orbo auth login` prints only static literals with zero clear-text logging of exceptions, paths, or sensitive OAuth data.
+- **Code quality cleanup:** Resolved all CodeQL empty-`except` and unused-import notices across `src/orbo/backups.py`, `src/orbo/net.py`, `src/orbo/search.py`, `src/orbo/tui.py`, `src/orbo/managers.py`, `src/orbo/updater.py`, and `src/orbo/security.py`.
 
 ## What's New in Orbo v2.1.0
 
@@ -79,8 +84,8 @@ uv tool install --editable . --force
 If downloading a release wheel:
 
 ```bash
-uv tool install ./orbo-2.1.0-py3-none-any.whl
-# or: pipx install ./orbo-2.1.0-py3-none-any.whl
+uv tool install ./orbo-2.1.1-py3-none-any.whl
+# or: pipx install ./orbo-2.1.1-py3-none-any.whl
 ```
 
 Verify your setup:

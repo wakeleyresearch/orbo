@@ -18,7 +18,7 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence, TextIO
 
-from .output import _paint, _use_color
+from .output import _paint
 
 try:
     import termios

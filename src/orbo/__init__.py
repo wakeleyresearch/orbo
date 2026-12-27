@@ -3,4 +3,4 @@
 __all__ = ["__version__", "APP_NAME"]
 
 APP_NAME = "orbo"
-__version__ = "2.1.0"
+__version__ = "2.1.1"

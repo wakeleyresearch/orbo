@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import time
 import urllib.error
@@ -49,10 +50,9 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         try:
             new_parsed = validate_url(resolved_url, allow_http=self._allow_http, allow_file=False)
         except SecurityError:
-            try:
+            # Best-effort close of the redirect response stream before raising SecurityError.
+            with contextlib.suppress(Exception):
                 fp.close()
-            except Exception:
-                pass
             raise
         new_req = super().redirect_request(req, fp, code, msg, headers, resolved_url)
         if new_req is None:
@@ -277,7 +277,8 @@ def download_to_dir(
                         expected = h
                         break
         except (urllib.error.URLError, SecurityError, OSError):
-            pass
+            # Optional checksum sidecar fetch is best-effort; continue if unavailable.
+            expected = None
 
     if expected and actual_sha != expected:
         out_path.unlink(missing_ok=True)

@@ -18,14 +18,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .catalog import (
-    BUILTIN_OFFICIAL_PACKAGES as _KNOWN_OFFICIAL_PACKAGES,
-    KNOWN_MULTIWORD_PACKAGES,
-    is_known_multiword_package,
-    lookup_official_candidates,
-)
+from .catalog import lookup_official_candidates
 from .config import AppPaths, Config, get_paths
-from .detect import USER_AGENT, _github_release_routes, default_json_fetcher
+from .detect import _github_release_routes, default_json_fetcher
 from .managers import enabled_manager_names, resolve_manager_alias
 from .models import RouteCandidate
 from .security import normalize_host_arch, run_captured_cmd

@@ -335,19 +335,62 @@ def load_oauth_client_config(client_secrets_path: Path | None = None) -> tuple[s
     )
 
 
-def run_oauth_login(
+def describe_signin_error(code: str) -> tuple[str, str]:
+    """Map a static OAuth sign-in error code to safe static message and suggestion literals."""
+    if code == "missing_client_config":
+        return (
+            "No OAuth client ID configured or client secrets JSON is invalid.",
+            "Pass `--client-secrets /path/to/client_secret.json`, set ORBO_OAUTH_CLIENT_ID, or use `orbo auth set-key` / `gcloud auth application-default login`.",
+        )
+    if code == "timeout":
+        return (
+            "Timed out waiting for OAuth browser callback.",
+            "Re-run `orbo auth login` and complete sign-in within 3 minutes.",
+        )
+    if code == "denied":
+        return (
+            "OAuth sign-in was denied by the authorization server.",
+            "Try again or use `orbo auth set-key`.",
+        )
+    if code == "state_mismatch":
+        return (
+            "OAuth state mismatch (CSRF protection triggered).",
+            "Re-run `orbo auth login`.",
+        )
+    if code == "missing_code":
+        return (
+            "OAuth callback did not contain an authorization code.",
+            "Re-run `orbo auth login`.",
+        )
+    if code == "token_exchange_failed":
+        return (
+            "OAuth token exchange failed.",
+            "Verify your OAuth client credentials and network connection.",
+        )
+    if code == "missing_access_token":
+        return (
+            "OAuth token endpoint returned no access token.",
+            "Re-run `orbo auth login`.",
+        )
+    return (
+        "OAuth sign-in could not be completed.",
+        "Try again or use `orbo auth set-key`.",
+    )
+
+
+def perform_browser_signin(
     paths: AppPaths,
     *,
-    client_secrets_path: Path | None = None,
+    config_file_path: Path | None = None,
     project_id: str | None = None,
     open_browser: bool = True,
     timeout_seconds: int = 180,
-) -> tuple[bool, str, str | None]:
-    """Perform OAuth2 Authorization Code + PKCE login flow via loopback callback."""
+) -> tuple[bool, str]:
+    """Perform OAuth2 Authorization Code + PKCE login flow, returning `(ok, static_status_code)`."""
     try:
-        client_id, client_secret = load_oauth_client_config(client_secrets_path)
-    except ValueError as exc:
-        return False, str(exc), "You can alternatively use `orbo auth set-key` (Gemini API key) or `gcloud auth application-default login`."
+        client_id, client_secret = load_oauth_client_config(config_file_path)
+    except ValueError:
+        return False, "missing_client_config"
 
     verifier = secrets.token_urlsafe(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
@@ -401,6 +444,7 @@ def run_oauth_login(
         try:
             webbrowser.open(auth_url)
         except Exception:
+            # Browser auto-open is optional; the user already has the URL above.
             pass
 
     got_callback = done.wait(timeout=timeout_seconds)
@@ -408,13 +452,13 @@ def run_oauth_login(
     server.server_close()
 
     if not got_callback:
-        return False, "Timed out waiting for OAuth browser callback.", "Re-run `orbo auth login` and complete sign-in within 3 minutes."
+        return False, "timeout"
     if result_box["error"]:
-        return False, f"OAuth login denied: {result_box['error']}", "Try again or use `orbo auth set-key`."
+        return False, "denied"
     if result_box["state"] != state:
-        return False, "OAuth state mismatch (CSRF protection triggered).", "Re-run `orbo auth login`."
+        return False, "state_mismatch"
     if not result_box["code"]:
-        return False, "OAuth callback did not contain an authorization code.", "Re-run `orbo auth login`."
+        return False, "missing_code"
 
     form = {
         "grant_type": "authorization_code",
@@ -427,11 +471,11 @@ def run_oauth_login(
         form["client_secret"] = client_secret
     try:
         tok = _default_post_form(GOOGLE_TOKEN_URL, form)
-    except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
-        return False, f"Token exchange failed: {exc}", "Verify your OAuth client credentials and network connection."
+    except (urllib.error.URLError, json.JSONDecodeError, OSError):
+        return False, "token_exchange_failed"
 
     if not tok.get("access_token"):
-        return False, "OAuth token endpoint returned no access token.", "Re-run `orbo auth login`."
+        return False, "missing_access_token"
 
     stored = {
         "access_token": tok["access_token"],
@@ -442,7 +486,29 @@ def run_oauth_login(
         "project_id": project_id or os.environ.get("GOOGLE_CLOUD_PROJECT"),
     }
     atomic_write_json(paths.oauth_token_file, stored, mode=0o600)
-    return True, f"Signed in via Google OAuth. Token saved securely to {paths.oauth_token_file}.", None
+    return True, "ok"
+
+
+def run_oauth_login(
+    paths: AppPaths,
+    *,
+    client_secrets_path: Path | None = None,
+    project_id: str | None = None,
+    open_browser: bool = True,
+    timeout_seconds: int = 180,
+) -> tuple[bool, str, str | None]:
+    """Perform OAuth2 Authorization Code + PKCE login flow via loopback callback."""
+    ok, code = perform_browser_signin(
+        paths,
+        config_file_path=client_secrets_path,
+        project_id=project_id,
+        open_browser=open_browser,
+        timeout_seconds=timeout_seconds,
+    )
+    if ok:
+        return True, "Signed in via Google OAuth. Credentials saved securely (mode 0600).", None
+    msg, suggestion = describe_signin_error(code)
+    return False, msg, suggestion
 
 
 def _build_ask_prompt(query: str, config: Config) -> tuple[str, str]:

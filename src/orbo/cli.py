@@ -71,7 +71,8 @@ from .output import (
 )
 from .progress import InstallSession, clear_active_inline
 from .registry import Registry
-from .search import is_known_multiword_package, search_packages
+from .catalog import is_known_multiword_package
+from .search import search_packages
 from .tui import is_interactive, prompt_confirm_choice
 from .updater import resolve_update_target, self_update_orbo, update_installs
 

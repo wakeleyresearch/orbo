@@ -71,7 +71,10 @@ class TestCorpora(unittest.TestCase):
             seen_ids.add(cid)
             with self.subTest(url_case=cid):
                 jfetch = _make_json_fetcher(case.get("mock_json") or {})
-                with mock.patch("orbo.detect.has_libfuse2", return_value=bool(case["has_libfuse2"])):
+                with (
+                    mock.patch("orbo.detect.has_libfuse2", return_value=bool(case["has_libfuse2"])),
+                    mock.patch("orbo.detect.normalize_host_arch", return_value="x86_64"),
+                ):
                     routes, warnings = analyze_url_routes(
                         case["url"],
                         self.cfg,

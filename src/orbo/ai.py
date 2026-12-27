@@ -439,7 +439,8 @@ def _build_ask_prompt(query: str, config: Config) -> tuple[str, str]:
         f"User system: {sys_info['os']} ({sys_info['arch']}). "
         f"Enabled orbo package managers/installers: {', '.join(sys_info['enabled_managers'])}. "
         "Recommend trustworthy, actively maintained software suited to this exact OS and architecture. "
-        "Prefer routes orbo supports directly (`orbo <url>` for GitHub repos/releases, Flathub, Snapcraft, PyPI, npm, crates.io, Homebrew formulae, or direct .deb/.AppImage/.tar.gz/.whl URLs). "
+        "Prefer routes orbo supports directly (`orbo <url>` for GitHub repos/releases, Flathub, Snapcraft, PyPI, npm, crates.io, Homebrew formulae, Node.js https://nodejs.org/dist/latest/, or direct .deb/.AppImage/.tar.gz/.whl URLs). "
+        "NEVER hardcode outdated or pinned version numbers in download URLs (use floating latest URLs like https://github.com/owner/repo, https://nodejs.org/dist/latest/, https://pypi.org/project/<pkg>/, https://www.npmjs.com/package/<pkg>) unless the user explicitly asks for a specific version. "
         "CRITICAL: ONLY set \"installable\": true and emit `command: \"orbo <url>\"` when the URL is a real public installable route (never a vendor homepage, login console, or paywalled portal). "
         "For commercial/enterprise/login-gated software (e.g., CrowdStrike Falcon Sensor) or anything needing manual browser download/tokens, set \"installable\": false, \"command\": \"\", put the portal/docs URL in \"url\", and explain in \"notes\" to download the installer and run `orbo ~/Downloads/<file>`. "
         "Respond ONLY with valid JSON matching this schema:\n"
@@ -510,6 +511,154 @@ def _is_transient_error(exc: Exception) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code in {404, 429, 500, 502, 503, 504}
     return isinstance(exc, (TimeoutError, urllib.error.URLError))
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+    return cleaned
+
+
+@dataclass(slots=True)
+class GeminiJsonResponse:
+    """Structured response from `call_gemini_json` used by Gemini Lite hooks."""
+
+    ok: bool
+    model: str
+    data: dict[str, Any] | None = None
+    raw_text: str = ""
+    auth_mode: str | None = None
+    reason: str | None = None
+    suggestion: str | None = None
+
+
+def call_gemini_json(
+    system_instruction: str,
+    user_prompt: str,
+    paths: AppPaths,
+    config: Config,
+    *,
+    model_override: str | None = None,
+    temperature: float = 0.1,
+    post_json: HttpPostJson | None = None,
+    post_form: Callable[[str, dict[str, str]], dict[str, Any]] | None = None,
+) -> GeminiJsonResponse:
+    """Invoke a Gemini model expecting a strict JSON object response (shared by hooks)."""
+    primary_model = (
+        model_override
+        or os.environ.get("ORBO_HOOKS_MODEL")
+        or config.hooks_model
+        or DEFAULT_GEMINI_MODEL
+    ).strip()
+    auth = resolve_auth(paths, config, post_form=post_form)
+    if auth is None:
+        return GeminiJsonResponse(
+            ok=False,
+            model=primary_model,
+            reason="No Gemini authentication credentials found (API key or OAuth login).",
+            suggestion="Configure auth with `orbo auth` or disable Gemini hooks with `orbo hooks`.",
+        )
+
+    payload: dict[str, Any] = {
+        "systemInstruction": {"parts": [{"text": system_instruction}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": temperature,
+        },
+    }
+    headers: dict[str, str] = {}
+    if auth.mode == "api_key" and auth.api_key:
+        headers["x-goog-api-key"] = auth.api_key
+    elif auth.bearer_token:
+        headers["Authorization"] = f"Bearer {auth.bearer_token}"
+        if auth.project_id:
+            headers["x-goog-user-project"] = auth.project_id
+
+    models_to_try: list[str] = [primary_model]
+    for fb in DEFAULT_GEMINI_FALLBACK_MODELS:
+        if fb not in models_to_try:
+            models_to_try.append(fb)
+
+    sender = post_json or _default_post_json
+    resp_json: dict[str, Any] | None = None
+    model = primary_model
+    last_exc: Exception | None = None
+
+    for idx, candidate_model in enumerate(models_to_try):
+        model = candidate_model
+        endpoint = _build_endpoint(candidate_model, auth)
+        try:
+            resp_json = sender(endpoint, payload, headers)
+            last_exc = None
+            break
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+            last_exc = exc
+            if isinstance(exc, urllib.error.HTTPError):
+                if not _is_transient_error(exc) or idx == len(models_to_try) - 1:
+                    break
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                continue
+            if not _is_transient_error(exc) or idx == len(models_to_try) - 1:
+                break
+
+    if last_exc is not None or resp_json is None:
+        exc = last_exc
+        if isinstance(exc, urllib.error.HTTPError):
+            try:
+                exc.close()
+            except Exception:
+                pass
+            if exc.code in {401, 403}:
+                return GeminiJsonResponse(
+                    ok=False, model=model, auth_mode=auth.mode,
+                    reason=f"Gemini authentication failed (HTTP {exc.code}).",
+                    suggestion="Verify credentials with `orbo auth status` or `orbo auth`.",
+                )
+            if exc.code == 429:
+                return GeminiJsonResponse(
+                    ok=False, model=model, auth_mode=auth.mode,
+                    reason="Gemini rate limit or quota exceeded (HTTP 429).",
+                    suggestion="Retry later or run with `--no-hooks`.",
+                )
+            return GeminiJsonResponse(
+                ok=False, model=model, auth_mode=auth.mode,
+                reason=f"Gemini request failed (HTTP {exc.code}).",
+                suggestion="Check model availability via `orbo hooks model <model>` or run with `--no-hooks`.",
+            )
+        return GeminiJsonResponse(
+            ok=False, model=model, auth_mode=auth.mode,
+            reason=f"Could not reach Gemini API: {exc}",
+            suggestion="Check connectivity or run with `--no-hooks`.",
+        )
+
+    raw_text = _extract_response_text(resp_json)
+    if not raw_text:
+        return GeminiJsonResponse(
+            ok=False, model=model, auth_mode=auth.mode,
+            reason="Gemini returned an empty response.",
+            suggestion="Retry or run with `--no-hooks`.",
+        )
+    try:
+        parsed = json.loads(_strip_json_fences(raw_text))
+        if not isinstance(parsed, dict):
+            raise TypeError("Expected JSON object")
+    except (json.JSONDecodeError, TypeError) as exc:
+        return GeminiJsonResponse(
+            ok=False, model=model, raw_text=raw_text, auth_mode=auth.mode,
+            reason=f"Gemini returned invalid JSON: {exc}",
+            suggestion="Retry or choose a different lite model via `orbo hooks model <model>`.",
+        )
+    return GeminiJsonResponse(ok=True, model=model, data=parsed, raw_text=raw_text, auth_mode=auth.mode)
 
 
 def ask_gemini(

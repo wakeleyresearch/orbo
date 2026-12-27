@@ -115,6 +115,47 @@ def is_appimage_elf(path: Path) -> bool:
     )
 
 
+def has_libfuse2() -> bool:
+    """Return True if libfuse.so.2 (required to mount Type 2 AppImages via FUSE) is installed."""
+    lib_dirs: list[Path] = [
+        Path("/lib"),
+        Path("/lib64"),
+        Path("/usr/lib"),
+        Path("/usr/lib64"),
+        Path("/lib/x86_64-linux-gnu"),
+        Path("/usr/lib/x86_64-linux-gnu"),
+        Path("/lib/aarch64-linux-gnu"),
+        Path("/usr/lib/aarch64-linux-gnu"),
+        Path("/lib/i386-linux-gnu"),
+        Path("/usr/lib/i386-linux-gnu"),
+        Path("/usr/local/lib"),
+        Path("/usr/local/lib64"),
+    ]
+    for raw_dir in (os.environ.get("LD_LIBRARY_PATH") or "").split(":"):
+        if raw_dir.strip():
+            lib_dirs.append(Path(raw_dir.strip()))
+
+    for d in lib_dirs:
+        if not d.is_dir():
+            continue
+        try:
+            for entry in d.iterdir():
+                if entry.name == "libfuse.so.2" or entry.name.startswith("libfuse.so.2."):
+                    return True
+        except OSError:
+            continue
+
+    ldconfig = shutil.which("ldconfig") or ("/sbin/ldconfig" if Path("/sbin/ldconfig").is_file() else None)
+    if ldconfig:
+        try:
+            proc = subprocess.run([ldconfig, "-p"], check=False, capture_output=True, text=True, timeout=5)
+            if proc.returncode == 0 and "libfuse.so.2" in proc.stdout:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
+
+
 def validate_url(url: str, *, allow_http: bool = False) -> urllib.parse.SplitResult:
     """Validate URL scheme and basic safety rules."""
     if not url or any(ch in url for ch in ("\x00", "\r", "\n")):

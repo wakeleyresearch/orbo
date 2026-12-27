@@ -445,13 +445,19 @@ def _search_github(
             if mgr not in enabled:
                 continue
             route.metadata.setdefault("source_url", html_url)
+            if route.manager == "appimage" and route.metadata.get("needs_fuse2"):
+                route_bonus = -2 if route.score < 90 else 1
+            elif route.manager in {"deb", "appimage", "flatpak"} or (route.manager == "archive" and route.score >= 90):
+                route_bonus = 3
+            else:
+                route_bonus = 0
             matches.append(
                 PackageMatch(
                     route=route,
                     display_name=f"{rname} ({route.manager})",
                     description=desc,
                     source="github",
-                    match_score=base_score + (3 if route.manager in {"deb", "appimage", "flatpak"} else 0),
+                    match_score=base_score + route_bonus,
                     match_reason=f"GitHub {full_name} — {reason}",
                     popularity=stars,
                     source_url=html_url,

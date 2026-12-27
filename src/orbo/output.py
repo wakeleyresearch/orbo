@@ -12,6 +12,7 @@ from .models import (
     InstallResult,
     ManagerStatus,
     RouteCandidate,
+    SelfInstallAction,
     TrackedInstall,
     UpdateItem,
     VerificationReport,
@@ -263,4 +264,267 @@ def format_package_matches(query: str, matches: list[Any], warnings: list[str] |
             lines.append(f"     Target: {match.route.target}")
     for w in warnings or []:
         lines.append(f"  {yellow('Note:')} {w}")
+    return "\n".join(lines)
+
+
+def format_self_install_action(action: SelfInstallAction) -> str:
+    """Format a single `orbo self-install` step line."""
+    if action.status == "ok":
+        badge = green("[OK]")
+    elif action.status == "already_ready":
+        badge = cyan("[READY]")
+    elif action.status == "dry_run":
+        badge = yellow("[DRY-RUN]")
+    elif action.status == "skipped":
+        badge = yellow("[SKIPPED]")
+    else:
+        badge = red("[FAILED]")
+    msg = action.message.removeprefix("[dry-run] ") if action.status == "dry_run" else action.message
+    lines = [f"{badge} {bold(action.name)}: {msg}"]
+    if action.suggestion:
+        lines.append(f"  Suggestion: {action.suggestion}")
+    return "\n".join(lines)
+
+
+def format_self_install_results(
+    actions: list[SelfInstallAction],
+    *,
+    already_ready: list[ManagerStatus] | None = None,
+    foreign_distro: list[ManagerStatus] | None = None,
+    manual_only: list[ManagerStatus] | None = None,
+    dry_run: bool = False,
+) -> str:
+    """Format a complete `orbo self-install` execution or dry-run report."""
+    header = bold("orbo self-install preview (dry-run):" if dry_run else "orbo self-install summary:")
+    lines = [header]
+    for act in actions:
+        lines.append("  " + format_self_install_action(act).replace("\n", "\n  "))
+
+    ok_cnt = sum(1 for a in actions if a.status == "ok")
+    ready_cnt = sum(1 for a in actions if a.status == "already_ready")
+    dry_cnt = sum(1 for a in actions if a.status == "dry_run")
+    fail_cnt = sum(1 for a in actions if a.status == "failed")
+    skip_cnt = sum(1 for a in actions if a.status == "skipped")
+
+    lines.append("")
+    if dry_run:
+        lines.append(f"  Planned: {yellow(str(dry_cnt))}  Already ready: {cyan(str(ready_cnt))}")
+    else:
+        lines.append(
+            f"  Completed: {green(str(ok_cnt))}  Already ready: {cyan(str(ready_cnt))}  "
+            f"Skipped: {yellow(str(skip_cnt))}  Failed: {red(str(fail_cnt))}"
+        )
+
+    if already_ready:
+        names = ", ".join(m.name for m in already_ready)
+        lines.append(f"  Already installed & enabled ({len(already_ready)}): {names}")
+    if foreign_distro:
+        names = ", ".join(m.name for m in foreign_distro)
+        lines.append(f"  Skipped foreign-distro managers ({len(foreign_distro)}): {names}")
+    if manual_only:
+        lines.append("  Manual-only installers on this host:")
+        for m in manual_only:
+            lines.append(f"    - {m.name}: {m.install_hint}")
+    return "\n".join(lines)
+
+
+def _paint_score(score: int) -> str:
+    label = f"{score}/5"
+    if score >= 4:
+        return green(label)
+    if score == 3:
+        return yellow(label)
+    return red(label)
+
+
+def format_hooks_status(config: Any, auth_status: dict[str, Any]) -> str:
+    """Format current hook toggles, lite model, and Gemini auth readiness."""
+    from .config import HOOK_SPECS
+
+    lines = [bold("orbo hooks configuration (all disabled by default):")]
+    ai_state = green(f"{auth_status['active_mode']} ({auth_status['active_source']})") if auth_status.get("configured") else yellow("not configured")
+    lines.append(f"  Hooks model:  {config.hooks_model}")
+    lines.append(f"  Gemini auth:  {ai_state}")
+    lines.append("")
+    for key, label, desc in HOOK_SPECS:
+        on = config.hook_enabled(key)
+        badge = green("enabled ") if on else yellow("disabled")
+        lines.append(f"  [{badge}] {bold(key):<22} {label}")
+        lines.append(f"             {desc}")
+    custom_hooks = getattr(config, "custom_hooks", []) or []
+    lines.append("")
+    if not custom_hooks:
+        lines.append(f"  Custom hooks: none (create one via `orbo hooks` or `orbo hooks create \"...\"`).")
+    else:
+        lines.append(bold(f"  Custom hooks ({len(custom_hooks)}):"))
+        for hk in custom_hooks:
+            badge = green("enabled ") if hk.enabled else yellow("disabled")
+            lines.append(
+                f"    [{badge}] {bold(hk.id):<20} {hk.name} "
+                f"{cyan(f'[{hk.event} · {hk.kind} · on_failure={hk.on_failure}]')}"
+            )
+            if hk.description:
+                lines.append(f"               {hk.description}")
+            body = hk.command if hk.kind == "shell_command" else hk.prompt
+            if body:
+                snippet = body.replace("\n", " ")[:100]
+                lbl = "Cmd:" if hk.kind == "shell_command" else "Prompt:"
+                lines.append(f"               {lbl} {snippet}")
+    return "\n".join(lines)
+
+
+def format_custom_hook_draft(draft: Any) -> str:
+    """Format a Gemini-authored CustomHook draft for review before saving."""
+    if not draft.ok or draft.hook is None:
+        lines = [f"{red('[FAILED]')} Could not generate custom hook ({draft.model})."]
+        if draft.error:
+            lines.append(f"  Reason:     {draft.error}")
+        if draft.suggestion:
+            lines.append(f"  Suggestion: {draft.suggestion}")
+        return "\n".join(lines)
+    hk = draft.hook
+    lines = [
+        bold(f"Draft custom hook (authored by {draft.model}):"),
+        f"  ID:          {bold(hk.id)}",
+        f"  Name:        {hk.name}",
+        f"  Description: {hk.description}",
+        f"  Event:       {cyan(hk.event)}",
+        f"  Kind:        {cyan(hk.kind)}",
+        f"  On failure:  {hk.on_failure}",
+    ]
+    if hk.kind == "gemini_prompt":
+        lines.append(f"  Prompt:\n    {hk.prompt}")
+    else:
+        lines.append(f"  Command:\n    {yellow(hk.command)}")
+        lines.append(f"  Timeout:     {hk.timeout_seconds}s")
+    if draft.explanation:
+        lines.append(f"  Rationale:   {draft.explanation}")
+    if draft.security_notes:
+        lines.append(yellow("  Security notes:"))
+        for note in draft.security_notes:
+            lines.append(f"    ! {note}")
+    return "\n".join(lines)
+
+
+def format_custom_hook_results(results: list[Any]) -> str:
+    """Format execution outcomes of enabled custom hooks."""
+    lines: list[str] = []
+    for res in results:
+        if res.status == "ok":
+            badge = green(f"[HOOK:{res.hook_id}]")
+        elif res.status == "dry_run":
+            badge = yellow(f"[DRY-RUN:HOOK:{res.hook_id}]")
+        elif res.status in {"warn", "confirm", "error"}:
+            badge = yellow(f"[HOOK:{res.hook_id}]")
+        else:
+            badge = red(f"[BLOCKED:HOOK:{res.hook_id}]")
+        lines.append(f"{badge} {res.message}")
+        for det in res.details:
+            lines.append(f"  - {det}")
+    return "\n".join(lines)
+
+
+def format_trust_check(result: Any) -> str:
+    """Format `warn_untrusted` Gemini Lite hook verdict."""
+    if not result.ok:
+        return f"{yellow('[HOOK:WARN]')} Gemini Lite trust hook skipped: {result.error}"
+    if result.trust_level == "trusted":
+        return f"{green('[HOOK:TRUSTED]')} ({result.model}, {_paint_score(result.score)}) {result.summary or 'Looks official & trustworthy.'}"
+    badge = red("[HOOK:UNTRUSTED]") if result.trust_level == "untrusted" else yellow("[HOOK:CAUTION]")
+    lines = [f"{badge} ({result.model}, score {_paint_score(result.score)}) {result.summary or 'Questionable or unverified install source.'}"]
+    for reason in result.reasons:
+        lines.append(f"  - {reason}")
+    if result.safer_alternative:
+        lines.append(f"  {bold('Safer alternative:')} {result.safer_alternative}")
+    return "\n".join(lines)
+
+
+def format_system_package_list(packages: list[Any]) -> str:
+    """Format system-wide packages gathered across all sources grouped by source."""
+    if not packages:
+        return "No installed packages discovered."
+    by_source: dict[str, list[Any]] = {}
+    for p in packages:
+        by_source.setdefault(p.source, []).append(p)
+    lines = [bold(f"Installed packages across all sources ({len(packages)} total):")]
+    for src, items in by_source.items():
+        broken_cnt = sum(1 for i in items if i.broken_updater)
+        broken_note = f", {red(f'{broken_cnt} broken')}" if broken_cnt else ""
+        lines.append(f"\n  {bold(src.upper())} ({len(items)}{broken_note})")
+        for item in items:
+            ver = item.version or "-"
+            extra_parts = []
+            if item.source == "orbo" and item.manager:
+                extra_parts.append(item.manager)
+            if item.verify_status:
+                extra_parts.append(f"verify={item.verify_status}")
+            if item.notes:
+                extra_parts.append(item.notes)
+            extra = f"  [{', '.join(extra_parts)}]" if extra_parts else ""
+            if item.broken_updater:
+                lines.append(f"    {red('!')} {bold(item.name):<24} {ver:<16}{extra}")
+                if item.broken_reason:
+                    lines.append(f"        {red('Broken:')} {item.broken_reason}")
+            else:
+                lines.append(f"    - {bold(item.name):<24} {ver:<16}{extra}")
+    return "\n".join(lines)
+
+
+def format_package_audit(report: Any) -> str:
+    """Format Gemini Lite package method + trustworthiness (1-5) audit & proposed repairs."""
+    lines: list[str] = []
+    header_suffix = f" ({report.audited_count}/{report.total_count} packages via {report.model})"
+    if not report.ok:
+        lines.append(f"{yellow('[HOOK:AUDIT]')} {report.summary}")
+        if report.error:
+            lines.append(f"  Reason: {report.error}")
+    else:
+        lines.append(bold(f"Gemini Lite package audit{header_suffix}:"))
+        if report.summary:
+            lines.append(f"  {report.summary}")
+    if report.system_suggestions:
+        lines.append(bold("\n  System & install-method suggestions:"))
+        for s in report.system_suggestions:
+            lines.append(f"    - {s}")
+    if report.entries:
+        lines.append(bold("\n  Package ratings (1=worst, 5=best):"))
+        for entry in report.entries:
+            flags_str = f" [{', '.join(entry.flags)}]" if entry.flags else ""
+            lines.append(
+                f"    - {bold(entry.name):<22} ({entry.source})  "
+                f"trust={_paint_score(entry.trust_score)}  method={_paint_score(entry.method_rating)}{cyan(flags_str)}"
+            )
+            if entry.reason:
+                lines.append(f"        Note: {entry.reason}")
+            if entry.method_suggestion:
+                lines.append(f"        Method change: {yellow(entry.method_suggestion)}")
+            if entry.better_alternative:
+                lines.append(f"        Better alt:    {green(entry.better_alternative)}")
+    if report.repairs:
+        lines.append(bold(f"\n  Proposed updater & hook repairs ({len(report.repairs)}):"))
+        for idx, rep in enumerate(report.repairs, start=1):
+            lines.append(
+                f"    {idx}. {bold(rep.target)} [{cyan(rep.action)} · {rep.source}]: {rep.reason}"
+                + (f" ({rep.value})" if rep.value else "")
+            )
+    return "\n".join(lines)
+
+
+def format_repair_outcomes(outcomes: list[Any]) -> str:
+    """Format execution outcomes of applied repair proposals."""
+    if not outcomes:
+        return "No repairs executed."
+    lines = [bold("Repair results:")]
+    for out in outcomes:
+        if out.status == "ok":
+            badge = green("[REPAIRED]")
+        elif out.status == "dry_run":
+            badge = yellow("[DRY-RUN]")
+        elif out.status == "skipped":
+            badge = cyan("[SKIPPED]")
+        else:
+            badge = red("[FAILED]")
+        lines.append(f"  {badge} {bold(out.proposal.target)} ({out.proposal.action}): {out.message}")
+        if out.suggestion:
+            lines.append(f"    Suggestion: {out.suggestion}")
     return "\n".join(lines)

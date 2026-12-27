@@ -23,12 +23,24 @@ from .config import (
     Config,
     DEFAULT_TIE_BREAK_ORDER,
     GEMINI_MODEL_CHOICES,
+    HOOK_MODEL_CHOICES,
+    HOOK_SPECS,
     ON_TIE_CHOICES,
+    default_hooks_dict,
     save_config,
 )
 from .containers import probe_container_environment
-from .managers import get_manager_status, install_manager, list_managers
-from .models import TrackedInstall
+from .hooks import GeneratedHookDraft, generate_custom_hook_with_gemini
+from .managers import (
+    CONTAINER_MANAGERS,
+    SelfInstallOverview,
+    execute_self_install,
+    get_manager_status,
+    get_self_install_overview,
+    install_manager,
+    list_managers,
+)
+from .models import SelfInstallAction, TrackedInstall
 from .tui import (
     CheckItem,
     InputFn,
@@ -208,6 +220,8 @@ def run_interactive_managers_install(
     config: Config,
     *,
     dry_run: bool = False,
+    no_sudo: bool = False,
+    allow_scripts: bool = False,
     persist: bool = True,
     key_reader: KeyReader | None = None,
     input_fn: InputFn | None = None,
@@ -219,7 +233,7 @@ def run_interactive_managers_install(
     statuses = list_managers(config, probe_versions=False)
     missing = [s for s in statuses if not s.installed]
     auto_installable = [s for s in missing if s.install_supported]
-    manual_only = [s for s in missing if not s.install_supported]
+    manual_only = [s for s in missing if not s.install_supported and not s.distro_native]
 
     if not auto_installable:
         target.write("No missing package managers with automatic installation were found.\n")
@@ -236,7 +250,11 @@ def run_interactive_managers_install(
             label=m.name,
             checked=False,
             description=m.description,
-            badge=m.category,
+            badge=(
+                f"{m.category} · official script"
+                if m.requires_script_consent
+                else (f"{m.category} · binary" if m.install_method == "binary" else m.category)
+            ),
         )
         for m in auto_installable
     ]
@@ -268,9 +286,35 @@ def run_interactive_managers_install(
             target.flush()
             return []
 
+    confirm_cb = lambda msg: prompt_confirm_choice(
+        "Security confirmation for official installer script:",
+        default=False,
+        details=msg,
+        input_fn=input_fn,
+        out=target,
+    )
+    live_tty = bool(
+        key_reader is None
+        and input_fn is None
+        and sys.stdin.isatty()
+        and getattr(target, "isatty", lambda: False)()
+    )
+
     installed_names: list[str] = []
     for name in chosen:
-        ok, msg, suggestion = installer_fn(name, dry_run=dry_run)
+        if installer_fn is install_manager:
+            ok, msg, suggestion = install_manager(
+                str(name),
+                paths=paths,
+                config=config,
+                dry_run=dry_run,
+                no_sudo=no_sudo,
+                allow_scripts=allow_scripts,
+                confirm_prompter=confirm_cb,
+                interactive_io=live_tty,
+            )
+        else:
+            ok, msg, suggestion = installer_fn(name, dry_run=dry_run)
         prefix = "[OK]" if ok else "[FAILED]"
         target.write(f"{prefix} {msg}\n")
         if not ok and suggestion:
@@ -279,10 +323,214 @@ def run_interactive_managers_install(
             installed_names.append(str(name))
             if not dry_run:
                 config.enabled_managers[str(name)] = True
+                if str(name) in CONTAINER_MANAGERS and not config.offer_containers:
+                    config.offer_containers = True
     if installed_names and not dry_run and persist:
         save_config(paths, config)
     target.flush()
     return installed_names
+
+
+def _format_self_install_badge(category: str, action: str, method: str, requires_sudo: bool, requires_script_consent: bool) -> str:
+    if action == "enable":
+        return f"{category} · enable"
+    if requires_script_consent or method == "script":
+        return f"{category} · official script"
+    if method == "binary":
+        return f"{category} · binary"
+    if requires_sudo:
+        return f"{category} · sudo"
+    return f"{category} · {method or 'native'}"
+
+
+def run_interactive_self_install(
+    paths: AppPaths,
+    config: Config,
+    *,
+    dry_run: bool = False,
+    no_sudo: bool = False,
+    allow_scripts: bool = False,
+    include_containers: bool = False,
+    exclude_containers: bool = False,
+    skip_self: bool = False,
+    persist: bool = True,
+    key_reader: KeyReader | None = None,
+    input_fn: InputFn | None = None,
+    out: TextIO | None = None,
+    installer_fn: Callable[..., tuple[bool, str, str | None]] = install_manager,
+    overview_fn: Callable[..., SelfInstallOverview] | None = None,
+) -> tuple[list[SelfInstallAction], bool]:
+    """Interactive checklist to self-install orbo (launcher + PATH) and all offered installers."""
+    target = out if out is not None else sys.stdout
+    overview = (overview_fn or get_self_install_overview)(
+        config,
+        paths=paths,
+        include_containers=include_containers,
+        exclude_containers=exclude_containers,
+        no_sudo=no_sudo,
+    )
+
+    def _emit_line(act: SelfInstallAction) -> None:
+        tag = {
+            "ok": "[OK]",
+            "already_ready": "[READY]",
+            "dry_run": "[DRY-RUN]",
+            "skipped": "[SKIPPED]",
+        }.get(act.status, "[FAILED]")
+        msg = act.message.removeprefix("[dry-run] ") if act.status == "dry_run" else act.message
+        target.write(f"{tag} {act.name}: {msg}\n")
+        if act.suggestion:
+            target.write(f"  Suggestion: {act.suggestion}\n")
+        target.flush()
+
+    if not overview.candidates:
+        target.write("All applicable offered installers are already installed and enabled.\n")
+        actions, changed = execute_self_install(
+            [],
+            paths,
+            config,
+            dry_run=dry_run,
+            no_sudo=no_sudo,
+            allow_scripts=allow_scripts,
+            skip_self=skip_self,
+            persist=persist,
+            on_action=_emit_line,
+        )
+        if overview.foreign_distro:
+            skipped = ", ".join(m.name for m in overview.foreign_distro)
+            target.write(f"Skipped foreign-distro managers: {skipped}\n")
+        if overview.manual_only:
+            target.write("Manual-only installers on this host:\n")
+            for m in overview.manual_only:
+                target.write(f"  - {m.name}: {m.install_hint}\n")
+        target.flush()
+        return actions, changed
+
+    items: list[CheckItem] = []
+    by_name = {c.status.name: c for c in overview.candidates}
+    for cand in overview.candidates:
+        st = cand.status
+        plan = cand.plan
+        badge = _format_self_install_badge(
+            st.category,
+            cand.action,
+            plan.method,
+            plan.requires_sudo,
+            plan.requires_script_consent,
+        )
+        if cand.action == "enable":
+            desc = f"Already installed — enable in config ({st.description})"
+        elif st.name == "flatpak":
+            desc = f"{st.description} (+ Flathub remote)"
+        else:
+            desc = st.description
+        items.append(
+            CheckItem(
+                value=st.name,
+                label=st.name,
+                checked=cand.default_selected,
+                description=desc,
+                badge=badge,
+            )
+        )
+
+    subtitle_parts = [f"{len(overview.already_ready)} already ready"]
+    if overview.foreign_distro:
+        subtitle_parts.append(f"{len(overview.foreign_distro)} foreign-distro skipped")
+    subtitle_parts.append("Space toggles · Enter proceeds · q/Esc cancels")
+    chosen = toggle_many(
+        "orbo self-install — offered installers",
+        items,
+        subtitle="  •  ".join(subtitle_parts),
+        key_reader=key_reader,
+        input_fn=input_fn,
+        out=target,
+    )
+    if chosen is None:
+        target.write("Cancelled.\n")
+        target.flush()
+        return [], False
+
+    chosen_names = [str(x) for x in chosen]
+    if not chosen_names and skip_self:
+        target.write("No installers selected.\n")
+        target.flush()
+        return [], False
+
+    to_install = [n for n in chosen_names if n in by_name and by_name[n].action == "install"]
+    to_enable = [n for n in chosen_names if n in by_name and by_name[n].action == "enable"]
+    sudo_names = [n for n in to_install if by_name[n].plan.requires_sudo]
+    script_names = [n for n in to_install if by_name[n].plan.requires_script_consent]
+    container_names = [n for n in chosen_names if n in CONTAINER_MANAGERS]
+
+    if not dry_run:
+        summary_lines: list[str] = []
+        if not skip_self:
+            summary_lines.append(f"  - Ensure `orbo` executable and {paths.bin_dir} on PATH")
+        if to_install:
+            summary_lines.append(f"  - Install ({len(to_install)}): {', '.join(to_install)}")
+        if to_enable:
+            summary_lines.append(f"  - Enable already-installed ({len(to_enable)}): {', '.join(to_enable)}")
+        if sudo_names:
+            summary_lines.append(f"  - Requires sudo: {', '.join(sudo_names)}")
+        if script_names:
+            summary_lines.append(
+                f"  - Official installer script(s) (will prompt for consent): {', '.join(script_names)}"
+            )
+        if container_names and not config.offer_containers:
+            summary_lines.append(
+                f"  - Will enable optional container support (offer_containers = true) for: {', '.join(container_names)}"
+            )
+        confirmed = prompt_confirm_choice(
+            "Self-install plan",
+            default=False,
+            details="\n".join(summary_lines),
+            input_fn=input_fn,
+            out=target,
+        )
+        if not confirmed:
+            target.write("Cancelled.\n")
+            target.flush()
+            return [], False
+
+    confirm_cb = lambda msg: prompt_confirm_choice(
+        "Security confirmation for official installer script:",
+        default=False,
+        details=msg,
+        input_fn=input_fn,
+        out=target,
+    )
+    live_tty = bool(
+        key_reader is None
+        and input_fn is None
+        and sys.stdin.isatty()
+        and getattr(target, "isatty", lambda: False)()
+    )
+
+    actions, changed = execute_self_install(
+        chosen_names,
+        paths,
+        config,
+        dry_run=dry_run,
+        no_sudo=no_sudo,
+        allow_scripts=allow_scripts,
+        skip_self=skip_self,
+        persist=persist,
+        confirm_prompter=confirm_cb,
+        interactive_io=live_tty,
+        installer_fn=installer_fn,
+        action_map={c.status.name: c.action for c in overview.candidates},
+        on_action=_emit_line,
+    )
+
+    if changed and persist and not dry_run:
+        target.write(f"Saved updated installer config to {paths.config_file} (mode 0600).\n")
+    if overview.manual_only:
+        target.write("Manual-only installers on this host:\n")
+        for m in overview.manual_only:
+            target.write(f"  - {m.name}: {m.install_hint}\n")
+    target.flush()
+    return actions, changed
 
 
 def _edit_ai_settings(
@@ -746,6 +994,542 @@ def _edit_container_settings(
     return changed
 
 
+def _pick_hooks_model(
+    current_model: str,
+    *,
+    key_reader: KeyReader | None = None,
+    input_fn: InputFn | None = None,
+    out: TextIO | None = None,
+) -> str | None:
+    options: list[SelectOption] = []
+    preset_names = {name for name, _ in HOOK_MODEL_CHOICES}
+    default_idx = 0
+    for idx, (name, desc) in enumerate(HOOK_MODEL_CHOICES):
+        if name == current_model:
+            default_idx = idx
+        options.append(
+            SelectOption(
+                value=name,
+                label=name,
+                description=desc,
+                badge="current" if name == current_model else "",
+            )
+        )
+    if current_model and current_model not in preset_names:
+        default_idx = len(options)
+        options.append(
+            SelectOption(
+                value=current_model,
+                label=current_model,
+                description="Currently configured custom lite model",
+                badge="current",
+            )
+        )
+    options.append(
+        SelectOption(
+            value="__custom__",
+            label="Custom model ID…",
+            description="Enter any Gemini model identifier manually",
+        )
+    )
+    chosen = select_one(
+        "Lite Gemini model for hooks",
+        options,
+        default_index=default_idx,
+        key_reader=key_reader,
+        input_fn=input_fn,
+        out=out,
+    )
+    if chosen is None:
+        return None
+    if chosen == "__custom__":
+        custom = prompt_text(
+            "Enter custom Gemini lite model ID",
+            default=current_model,
+            allow_empty=False,
+            input_fn=input_fn,
+            out=out,
+        )
+        return custom if custom else None
+    return str(chosen)
+
+
+def _create_custom_hook_interactive(
+    paths: AppPaths,
+    config: Config,
+    *,
+    persist_immediately: bool = False,
+    key_reader: KeyReader | None = None,
+    input_fn: InputFn | None = None,
+    out: TextIO | None = None,
+    generator_fn: Callable[..., GeneratedHookDraft] = generate_custom_hook_with_gemini,
+) -> bool:
+    """Guide the user to describe a hook to authenticated Gemini, review it, and save it."""
+    target = out if out is not None else sys.stdout
+    auth_st = auth_status_summary(paths, config)
+    if not auth_st["configured"] and generator_fn is generate_custom_hook_with_gemini:
+        target.write(
+            "[FAILED] Creating a custom hook with Gemini requires Gemini authentication.\n"
+            "  Suggestion: Run `orbo auth` (or open AI / Gemini settings in `orbo config`) to set an API key or sign in.\n"
+        )
+        target.flush()
+        return False
+
+    request_text = prompt_text(
+        "Describe the custom hook you want Gemini to create",
+        subtitle="Examples: 'warn before installing proprietary apps', 'log every install to ~/orbo.log', 'check for duplicate tools on orbo list'",
+        allow_empty=False,
+        input_fn=input_fn,
+        out=target,
+    )
+    if not request_text:
+        return False
+
+    prev_draft = None
+    feedback: str | None = None
+
+    while True:
+        target.write(f"\nAsking Gemini ({config.hooks_model}) to draft your hook…\n")
+        target.flush()
+        draft = generator_fn(
+            request_text,
+            paths,
+            config,
+            previous_draft=prev_draft,
+            feedback=feedback,
+        )
+        if not draft.ok or draft.hook is None:
+            target.write(f"[FAILED] {draft.error or 'Could not draft custom hook.'}\n")
+            if draft.suggestion:
+                target.write(f"  Suggestion: {draft.suggestion}\n")
+            target.flush()
+            return False
+
+        hk = draft.hook
+        target.write(
+            f"\nDraft custom hook ({draft.model}):\n"
+            f"  ID:          {hk.id}\n"
+            f"  Name:        {hk.name}\n"
+            f"  Description: {hk.description}\n"
+            f"  Event:       {hk.event}\n"
+            f"  Kind:        {hk.kind}\n"
+            f"  On failure:  {hk.on_failure}\n"
+        )
+        if hk.kind == "gemini_prompt":
+            target.write(f"  Prompt:      {hk.prompt}\n")
+        else:
+            target.write(f"  Command:     {hk.command}\n")
+        if draft.explanation:
+            target.write(f"  Rationale:   {draft.explanation}\n")
+        if draft.security_notes:
+            target.write("  Security notes:\n")
+            for note in draft.security_notes:
+                target.write(f"    ! {note}\n")
+        target.write("\n")
+        target.flush()
+
+        decision = select_one(
+            f"Review custom hook '{hk.id}'",
+            [
+                SelectOption(value="save_enable", label="Save & enable hook", description="Add to config and activate immediately"),
+                SelectOption(value="save_disabled", label="Save hook (disabled)", description="Add to config but keep turned off for now"),
+                SelectOption(value="revise", label="Revise with Gemini", description="Give Gemini feedback to adjust the draft"),
+                SelectOption(value="cancel", label="Cancel", description="Discard this draft"),
+            ],
+            default_index=0,
+            key_reader=key_reader,
+            input_fn=input_fn,
+            out=target,
+        )
+        if decision is None or decision == "cancel":
+            target.write("Cancelled.\n")
+            target.flush()
+            return False
+        if decision == "revise":
+            prev_draft = hk
+            feedback = prompt_text(
+                "What would you like Gemini to change?",
+                allow_empty=False,
+                input_fn=input_fn,
+                out=target,
+            )
+            if not feedback:
+                return False
+            continue
+
+        if decision == "save_enable" and hk.kind == "shell_command":
+            approved = prompt_confirm_choice(
+                f"Confirm you reviewed the shell command for '{hk.id}' and trust running it on '{hk.event}'?",
+                default=False,
+                details=hk.command,
+                input_fn=input_fn,
+                out=target,
+            )
+            if not approved:
+                target.write("Did not enable shell command hook.\n")
+                target.flush()
+                continue
+
+        hk.enabled = decision == "save_enable"
+        config.upsert_custom_hook(hk)
+        if persist_immediately:
+            save_config(paths, config)
+        state_lbl = "enabled" if hk.enabled else "disabled"
+        target.write(f"[OK] Saved custom hook '{hk.id}' ({hk.event}, {hk.kind}, {state_lbl}).\n")
+        target.flush()
+        return True
+
+
+def _manage_custom_hooks_interactive(
+    paths: AppPaths,
+    config: Config,
+    *,
+    persist_immediately: bool = False,
+    key_reader: KeyReader | None = None,
+    input_fn: InputFn | None = None,
+    out: TextIO | None = None,
+) -> bool:
+    """Toggle, inspect, or delete user-defined custom hooks."""
+    target = out if out is not None else sys.stdout
+    changed = False
+    while True:
+        if not config.custom_hooks:
+            target.write("No custom hooks configured.\n")
+            target.flush()
+            break
+        options = [
+            SelectOption(
+                value=hk.id,
+                label=f"{hk.id} ({hk.name})",
+                badge=f"{'on' if hk.enabled else 'off'} · {hk.event} · {hk.kind}",
+                description=hk.description,
+            )
+            for hk in config.custom_hooks
+        ]
+        options.append(SelectOption(value="__back__", label="Back"))
+        picked_id = select_one(
+            "Manage custom hooks",
+            options,
+            key_reader=key_reader,
+            input_fn=input_fn,
+            out=target,
+        )
+        if picked_id is None or picked_id == "__back__":
+            break
+        hk = config.get_custom_hook(str(picked_id))
+        if hk is None:
+            continue
+        act = select_one(
+            f"Custom hook '{hk.id}'",
+            [
+                SelectOption(
+                    value="toggle",
+                    label=f"{'Disable' if hk.enabled else 'Enable'} hook",
+                    badge="on" if hk.enabled else "off",
+                ),
+                SelectOption(value="inspect", label="Inspect prompt / command"),
+                SelectOption(value="delete", label="Delete custom hook"),
+                SelectOption(value="back", label="Back"),
+            ],
+            key_reader=key_reader,
+            input_fn=input_fn,
+            out=target,
+        )
+        if act == "toggle":
+            hk.enabled = not hk.enabled
+            changed = True
+            if persist_immediately:
+                save_config(paths, config)
+            target.write(f"[OK] Custom hook '{hk.id}' is now {'ENABLED' if hk.enabled else 'DISABLED'}.\n")
+            target.flush()
+        elif act == "inspect":
+            body = hk.command if hk.kind == "shell_command" else hk.prompt
+            target.write(
+                f"\n  ID:         {hk.id}\n"
+                f"  Name:       {hk.name}\n"
+                f"  Event:      {hk.event}\n"
+                f"  Kind:       {hk.kind}\n"
+                f"  Enabled:    {'yes' if hk.enabled else 'no'}\n"
+                f"  On failure: {hk.on_failure}\n"
+                f"  Body:       {body}\n\n"
+            )
+            target.flush()
+        elif act == "delete":
+            if prompt_confirm_choice(
+                f"Delete custom hook '{hk.id}'?",
+                default=False,
+                input_fn=input_fn,
+                out=target,
+            ):
+                config.remove_custom_hook(hk.id)
+                changed = True
+                if persist_immediately:
+                    save_config(paths, config)
+                target.write(f"[OK] Deleted custom hook '{hk.id}'.\n")
+                target.flush()
+    return changed
+
+
+def _edit_hooks_settings(
+    paths: AppPaths,
+    config: Config,
+    *,
+    persist_immediately: bool = False,
+    key_reader: KeyReader | None = None,
+    input_fn: InputFn | None = None,
+    out: TextIO | None = None,
+    generator_fn: Callable[..., GeneratedHookDraft] = generate_custom_hook_with_gemini,
+) -> bool:
+    """Interactive submenu for optional Gemini Lite & system-list hooks (all disabled by default)."""
+    target = out if out is not None else sys.stdout
+    changed = False
+    hook_category = {
+        "get_auto_select": "orbo get · lite Gemini",
+        "warn_untrusted": "install guard · lite Gemini",
+        "update_audit": "orbo update · lite Gemini",
+        "list_system_packages": "orbo list · local",
+        "list_trust_audit": "orbo list · lite Gemini",
+        "list_repair_hooks": "orbo list · lite Gemini",
+    }
+
+    while True:
+        enabled_cnt = sum(1 for key, _, _ in HOOK_SPECS if config.hook_enabled(key))
+        custom_cnt = len(config.custom_hooks)
+        custom_on = sum(1 for hk in config.custom_hooks if hk.enabled)
+        auth_st = auth_status_summary(paths, config)
+        auth_badge = auth_st["active_mode"] if auth_st["configured"] else "no Gemini auth"
+
+        options = [
+            SelectOption(
+                value="toggle",
+                label="Toggle built-in hooks (checkboxes)",
+                badge=f"{enabled_cnt}/{len(HOOK_SPECS)} on",
+                description="Choose individual hooks for get, install, update, and list",
+            ),
+            SelectOption(
+                value="create_custom",
+                label="Add custom hook with Gemini",
+                badge=str(auth_badge),
+                description="Tell authenticated Gemini what hook you want to create",
+            ),
+            SelectOption(
+                value="manage_custom",
+                label="Manage custom hooks (toggle / inspect / delete)",
+                badge=f"{custom_on}/{custom_cnt} on" if custom_cnt else "none",
+                description="Enable, disable, inspect, or remove custom hooks",
+                disabled=custom_cnt == 0,
+            ),
+            SelectOption(
+                value="preset_safety",
+                label="Quick preset: Gemini Lite get + untrusted guard",
+                description="Enable `get_auto_select` and `warn_untrusted`",
+            ),
+            SelectOption(
+                value="preset_all",
+                label="Quick preset: Enable all built-in hooks",
+                description="Enable get auto-select, untrusted guard, update audit/repair, system list & list audit/repair",
+            ),
+            SelectOption(
+                value="disable_all",
+                label="Disable all hooks (defaults)",
+                description="Turn every built-in and custom hook off",
+                disabled=(enabled_cnt + custom_on) == 0,
+            ),
+            SelectOption(
+                value="model",
+                label="Lite Gemini model for hooks",
+                badge=config.hooks_model,
+                description="Fast lite Gemini model used by AI hooks",
+            ),
+            SelectOption(
+                value="status",
+                label="Show hook status & Gemini auth",
+                badge=str(auth_badge),
+                description="Inspect active hooks and credential readiness",
+            ),
+            SelectOption(value="back", label="Done" if persist_immediately else "Back"),
+        ]
+        choice = select_one(
+            "Hooks (Gemini Lite & system inventory — disabled by default)",
+            options,
+            subtitle=f"{enabled_cnt}/{len(HOOK_SPECS)} built-in · {custom_on}/{custom_cnt} custom  •  model={config.hooks_model}  •  auth={auth_badge}",
+            key_reader=key_reader,
+            input_fn=input_fn,
+            out=target,
+        )
+        if choice is None or choice == "back":
+            break
+
+        if choice == "toggle":
+            items = [
+                CheckItem(
+                    value=key,
+                    label=label,
+                    checked=config.hook_enabled(key),
+                    description=desc,
+                    badge=hook_category.get(key, key),
+                )
+                for key, label, desc in HOOK_SPECS
+            ]
+            selected = toggle_many(
+                "Enable or disable orbo hooks",
+                items,
+                subtitle="All hooks default to off. Space toggles, Enter applies.",
+                key_reader=key_reader,
+                input_fn=input_fn,
+                out=target,
+            )
+            if selected is not None:
+                selected_set = {str(x) for x in selected}
+                new_hooks = {key: (key in selected_set) for key, _, _ in HOOK_SPECS}
+                if new_hooks != config.hooks:
+                    config.hooks = new_hooks
+                    changed = True
+                    if persist_immediately:
+                        save_config(paths, config)
+                    target.write(f"[OK] Updated hooks ({len(selected_set)}/{len(HOOK_SPECS)} enabled).\n")
+                    target.flush()
+
+        elif choice == "create_custom":
+            if _create_custom_hook_interactive(
+                paths,
+                config,
+                persist_immediately=persist_immediately,
+                key_reader=key_reader,
+                input_fn=input_fn,
+                out=target,
+                generator_fn=generator_fn,
+            ):
+                changed = True
+
+        elif choice == "manage_custom":
+            if _manage_custom_hooks_interactive(
+                paths,
+                config,
+                persist_immediately=persist_immediately,
+                key_reader=key_reader,
+                input_fn=input_fn,
+                out=target,
+            ):
+                changed = True
+
+        elif choice == "preset_safety":
+            for k in ("get_auto_select", "warn_untrusted"):
+                if not config.hook_enabled(k):
+                    config.hooks[k] = True
+                    changed = True
+            if changed and persist_immediately:
+                save_config(paths, config)
+            target.write("[OK] Enabled Gemini Lite get auto-selector and untrusted-install warning hooks.\n")
+            target.flush()
+
+        elif choice == "preset_all":
+            new_hooks = {key: True for key, _, _ in HOOK_SPECS}
+            if new_hooks != config.hooks:
+                config.hooks = new_hooks
+                changed = True
+                if persist_immediately:
+                    save_config(paths, config)
+            target.write(f"[OK] Enabled all {len(HOOK_SPECS)} built-in hooks.\n")
+            target.flush()
+
+        elif choice == "disable_all":
+            new_hooks = default_hooks_dict()
+            if new_hooks != config.hooks:
+                config.hooks = new_hooks
+                changed = True
+            for hk in config.custom_hooks:
+                if hk.enabled:
+                    hk.enabled = False
+                    changed = True
+            if changed and persist_immediately:
+                save_config(paths, config)
+            target.write("[OK] Disabled all hooks.\n")
+            target.flush()
+
+        elif choice == "model":
+            picked = _pick_hooks_model(
+                config.hooks_model,
+                key_reader=key_reader,
+                input_fn=input_fn,
+                out=target,
+            )
+            if picked and picked != config.hooks_model:
+                config.hooks_model = picked
+                changed = True
+                if persist_immediately:
+                    save_config(paths, config)
+                target.write(f"[OK] Hooks Gemini model set to '{config.hooks_model}'.\n")
+                target.flush()
+
+        elif choice == "status":
+            target.write("\n")
+            for key, label, _ in HOOK_SPECS:
+                state = "on " if config.hook_enabled(key) else "off"
+                target.write(f"  [{state}] {key:<22} {label}\n")
+            for hk in config.custom_hooks:
+                state = "on " if hk.enabled else "off"
+                target.write(f"  [{state}] {hk.id:<22} [custom:{hk.event}] {hk.name}\n")
+            target.write(f"  hooks_model: {config.hooks_model}\n")
+            target.write(f"  gemini_auth: {auth_badge}\n\n")
+            target.flush()
+    return changed
+
+
+def run_interactive_hooks_settings(
+    paths: AppPaths,
+    config: Config,
+    *,
+    key_reader: KeyReader | None = None,
+    input_fn: InputFn | None = None,
+    out: TextIO | None = None,
+    generator_fn: Callable[..., GeneratedHookDraft] = generate_custom_hook_with_gemini,
+) -> bool:
+    """Standalone interactive setup wizard for orbo hooks."""
+    return _edit_hooks_settings(
+        paths,
+        config,
+        persist_immediately=True,
+        key_reader=key_reader,
+        input_fn=input_fn,
+        out=out,
+        generator_fn=generator_fn,
+    )
+
+
+def pick_repairs(
+    proposals: Sequence[Any],
+    *,
+    title: str = "Select updater & hook repairs to apply",
+    key_reader: KeyReader | None = None,
+    input_fn: InputFn | None = None,
+    out: TextIO | None = None,
+) -> list[Any]:
+    """Checkbox picker over validated RepairProposals (safe repairs pre-selected)."""
+    actionable = [p for p in proposals if p.action != "manual_advice"]
+    if not actionable:
+        return []
+    items = [
+        CheckItem(
+            value=prop,
+            label=f"{prop.target} ({prop.action})",
+            checked=bool(prop.safe_auto),
+            badge=prop.source,
+            description=f"{prop.reason}" + (f" -> {prop.value}" if prop.value else ""),
+        )
+        for prop in actionable
+    ]
+    chosen = toggle_many(
+        title,
+        items,
+        subtitle="Safe updater/symlink/PATH repairs are pre-checked; Space toggles, Enter applies, q/Esc skips.",
+        key_reader=key_reader,
+        input_fn=input_fn,
+        out=out,
+    )
+    return list(chosen) if chosen else []
+
+
 def run_interactive_container_settings(
     paths: AppPaths,
     config: Config,
@@ -787,7 +1571,15 @@ def run_interactive_config(
         mgr_statuses = list_managers(working, probe_versions=False)
         mgr_enabled = sum(1 for s in mgr_statuses if s.enabled)
         mgr_installed = sum(1 for s in mgr_statuses if s.installed)
-        missing_auto = sum(1 for s in mgr_statuses if not s.installed and s.install_supported)
+        actionable_self = sum(
+            1
+            for s in mgr_statuses
+            if (not s.installed and s.install_supported)
+            or (s.installed and not s.enabled and s.category != "container")
+        )
+        hooks_on = sum(1 for key, _, _ in HOOK_SPECS if working.hook_enabled(key))
+        custom_hooks_on = sum(1 for hk in working.custom_hooks if hk.enabled)
+        hooks_badge = f"{hooks_on}/{len(HOOK_SPECS)} on" + (f" (+{custom_hooks_on} custom)" if custom_hooks_on else "") + f" · {working.hooks_model}"
         title = "orbo Interactive Configuration" + (" *" if dirty else "")
         subtitle = f"File: {paths.config_file}" + ("  •  unsaved changes" if dirty else "")
 
@@ -836,10 +1628,15 @@ def run_interactive_config(
             ),
             SelectOption(
                 value="install_missing",
-                label="Install missing package managers",
-                badge=f"{missing_auto} available",
-                description="Pick missing auto-installable managers to install now",
-                disabled=missing_auto == 0,
+                label="Self-install offered installers",
+                badge=f"{actionable_self} available" if actionable_self else "all ready",
+                description="Install offered package managers/installers & ensure orbo is on PATH",
+            ),
+            SelectOption(
+                value="hooks",
+                label="Hooks (Gemini Lite & system inventory)",
+                badge=hooks_badge,
+                description="Optional get auto-select, untrusted guard, update audit/repair, system list, custom Gemini hooks",
             ),
             SelectOption(
                 value="show",
@@ -1012,7 +1809,7 @@ def run_interactive_config(
                 dirty = True
 
         elif choice == "install_missing":
-            installed_now = run_interactive_managers_install(
+            _actions, changed_now = run_interactive_self_install(
                 paths,
                 working,
                 persist=False,
@@ -1020,7 +1817,18 @@ def run_interactive_config(
                 input_fn=input_fn,
                 out=target,
             )
-            if installed_now:
+            if changed_now:
+                dirty = True
+
+        elif choice == "hooks":
+            if _edit_hooks_settings(
+                paths,
+                working,
+                persist_immediately=False,
+                key_reader=key_reader,
+                input_fn=input_fn,
+                out=target,
+            ):
                 dirty = True
 
         elif choice == "show":
@@ -1139,6 +1947,8 @@ def _is_actionable_install_target(target: str) -> bool:
     if host in {"crates.io", "www.crates.io"} and re.match(r"^/crates/[A-Za-z0-9_-]+", path):
         return True
     if host == "formulae.brew.sh" and re.match(r"^/formula/[A-Za-z0-9@._+-]+", path):
+        return True
+    if host in {"nodejs.org", "www.nodejs.org"}:
         return True
     return False
 

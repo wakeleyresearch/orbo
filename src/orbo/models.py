@@ -219,7 +219,7 @@ class ManagerStatus:
     """Runtime status and configuration of a package manager or installer."""
 
     name: str
-    category: str  # system, ecosystem, file
+    category: str  # system, ecosystem, file, container
     description: str
     installed: bool
     enabled: bool
@@ -229,6 +229,25 @@ class ManagerStatus:
     install_hint: str
     version: str | None = None
     notes: str = ""
+    install_method: str = ""  # native | binary | script | builtin | foreign_distro | manual
+    requires_sudo: bool = False
+    requires_script_consent: bool = False
+    distro_native: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class SelfInstallAction:
+    """Result of one step in `orbo self-install`."""
+
+    name: str
+    action: str  # self_bin | path | install | enable | flathub
+    status: str  # ok | skipped | failed | dry_run | already_ready
+    message: str
+    method: str = ""
+    suggestion: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

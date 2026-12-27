@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,11 +26,19 @@ from .detect import (
 )
 from .managers import enabled_manager_names, resolve_manager_alias
 from .models import DetectedFile, InstallResult, RouteCandidate, TrackedFile, TrackedInstall
-from .pathmgr import ensure_bin_dir_in_path
+from .pathmgr import (
+    detect_deb_extra_bin_dirs,
+    detect_new_script_shell_env,
+    ensure_bin_dir_in_path,
+    ensure_manager_shell_env,
+    ensure_path_entries,
+    snapshot_script_bin_dirs,
+)
 from .registry import Registry, utc_now_iso
 from .security import (
     SecurityError,
     detect_elf_arch,
+    has_libfuse2,
     inspect_script_preview,
     normalize_host_arch,
     safe_extract_7z,
@@ -68,7 +78,22 @@ def _create_symlink(target: Path, link_path: Path) -> None:
     os.symlink(str(target), str(link_path))
 
 
-def _maybe_ensure_path(paths: AppPaths, config: Config, *, dry_run: bool) -> list[str]:
+def _maybe_ensure_path(
+    paths: AppPaths,
+    config: Config,
+    *,
+    dry_run: bool,
+    manager: str | None = None,
+) -> list[str]:
+    if manager:
+        res = ensure_manager_shell_env(
+            manager,
+            paths,
+            config,
+            dry_run=dry_run,
+            auto_modify=config.auto_add_path,
+        )
+        return res.instructions
     res = ensure_bin_dir_in_path(
         paths.bin_dir,
         dry_run=dry_run,
@@ -202,39 +227,320 @@ def _upsert_record(
     return record
 
 
+_INTERNAL_HELPER_BINS: frozenset[str] = frozenset({
+    "chrome-sandbox",
+    "chrome_crashpad_handler",
+    "crashpad_handler",
+    "nacl_helper",
+    "nacl_helper_bootstrap",
+    "nacl_irt_x86_64.nexe",
+    "qtwebengineprocess",
+    "minidump_stackwalk",
+    "squirrel",
+    "updater",
+    "xdg-open",
+    "xdg-mime",
+    "xdg-settings",
+})
+
+
 def _discover_executables(root: Path, app_name: str) -> list[Path]:
     """Identify user-facing executable binaries inside an extracted directory."""
     found: list[Path] = []
-    skip_dirs = {"lib", "lib64", "include", "doc", "docs", "share", "man", "tests", "test", "__pycache__", "node_modules"}
-    skip_exts = {".so", ".a", ".o", ".h", ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".png", ".svg", ".ico", ".desktop", ".xml", ".css", ".html", ".js"}
+    skip_dirs = {
+        "lib", "lib64", "include", "doc", "docs", "share", "man",
+        "tests", "test", "__pycache__", "node_modules",
+        "resources", "locales", "swiftshader", "plugins", "qml",
+    }
+    skip_exts = {
+        ".so", ".a", ".o", ".h", ".md", ".txt", ".json", ".yaml", ".yml", ".toml",
+        ".png", ".svg", ".ico", ".desktop", ".xml", ".css", ".html", ".js",
+        ".cmd", ".bat", ".ps1", ".exe", ".dll", ".pak", ".dat", ".bin", ".asar",
+    }
+    root_resolved = root.resolve()
 
-    # Priority 1: any `bin/` directory
+    def _is_valid_bin_entry(item: Path) -> bool:
+        low_name = item.name.lower()
+        if low_name in _INTERNAL_HELPER_BINS:
+            return False
+        if item.suffix.lower() in skip_exts or ".so." in low_name:
+            return False
+        if item.is_symlink():
+            try:
+                resolved = item.resolve(strict=True)
+                resolved.relative_to(root_resolved)
+            except (OSError, ValueError):
+                return False
+            return resolved.is_file() and bool((resolved.stat().st_mode & 0o111) or detect_elf_arch(resolved))
+        if not item.is_file():
+            return False
+        return bool((item.stat().st_mode & 0o111) or detect_elf_arch(item))
+
+    # Priority 1: top-level or non-library `bin/` directories (preserving executable symlinks like `bin/npm`)
     for bin_dir in sorted(p for p in root.rglob("bin") if p.is_dir()):
+        rel_parents = {part.lower() for part in bin_dir.relative_to(root).parts[:-1]}
+        if rel_parents & skip_dirs:
+            continue
         for item in sorted(bin_dir.iterdir()):
-            if item.is_file() and not item.is_symlink():
-                if (item.stat().st_mode & 0o111) or detect_elf_arch(item):
-                    found.append(item)
+            if _is_valid_bin_entry(item):
+                found.append(item)
     if found:
         return found
 
-    # Priority 2: executables anywhere outside skipped dirs
+    # Priority 2: executables anywhere outside skipped dirs (excluding Electron/Chromium internal helpers)
+    app_tokens = {app_name.lower(), app_name.lower().replace("-", "_"), app_name.lower().replace("_", "-")}
     for item in sorted(root.rglob("*")):
         if not item.is_file() or item.is_symlink():
             continue
         rel_parts = {p.lower() for p in item.relative_to(root).parts[:-1]}
         if rel_parts & skip_dirs:
             continue
-        if item.suffix.lower() in skip_exts or ".so." in item.name.lower():
+        low_name = item.name.lower()
+        if low_name in _INTERNAL_HELPER_BINS:
+            continue
+        if item.suffix.lower() in skip_exts or ".so." in low_name:
             continue
         st_mode = item.stat().st_mode
-        if detect_elf_arch(item) or ((st_mode & 0o111) and item.name.lower() in {app_name.lower(), app_name.lower().replace("-", "_")}):
+        if detect_elf_arch(item) or ((st_mode & 0o111) and low_name in app_tokens):
             found.append(item)
     if not found:
         for item in sorted(root.rglob("*")):
-            if item.is_file() and not item.is_symlink() and (item.stat().st_mode & 0o111):
-                if item.suffix.lower() not in skip_exts and ".so." not in item.name.lower():
-                    found.append(item)
+            low_name = item.name.lower()
+            if (
+                item.is_file()
+                and not item.is_symlink()
+                and (item.stat().st_mode & 0o111)
+                and low_name not in _INTERNAL_HELPER_BINS
+                and item.suffix.lower() not in skip_exts
+                and ".so." not in low_name
+            ):
+                found.append(item)
+    # Put primary executable matching app_name first
+    found.sort(key=lambda p: (0 if p.name.lower() in app_tokens else 1, len(p.relative_to(root).parts), p.name.lower()))
     return found
+
+
+def _is_gui_desktop_app(dest_dir: Path, app_name: str, *, is_appimage: bool = False) -> bool:
+    """Detect whether an extracted directory is a desktop GUI application needing a .desktop launcher."""
+    if is_appimage:
+        return True
+    if any(dest_dir.glob("*.desktop")):
+        return True
+    # Electron / Chromium desktop app markers (e.g., MarkText, Obsidian, VS Code)
+    if (dest_dir / "resources" / "app.asar").exists() or (dest_dir / "resources" / "app").is_dir():
+        return True
+    if (dest_dir / "chrome-sandbox").exists() or (dest_dir / "libffmpeg.so").exists():
+        return True
+    # Bundled desktop entries under share/applications
+    share_apps = dest_dir / "share" / "applications"
+    if share_apps.is_dir() and any(share_apps.glob("*.desktop")):
+        return True
+    # Qt / GTK GUI app markers
+    try:
+        top_names = {p.name.lower() for p in dest_dir.iterdir()}
+    except OSError:
+        top_names = set()
+    if any(n.startswith(("libqt5", "libqt6", "libgtk-", "libegl.so", "libvk_swiftshader")) for n in top_names):
+        return True
+    _ = app_name
+    return False
+
+
+def _find_app_icon(dest_dir: Path, app_name: str) -> Path | None:
+    """Find the best application icon (.svg or largest .png) inside an installed app directory."""
+    candidates: list[tuple[int, int, Path]] = []
+    app_low = app_name.lower()
+    for ext in ("*.svg", "*.png", "*.xpm"):
+        for fp in dest_dir.rglob(ext):
+            if not fp.is_file():
+                continue
+            low = fp.name.lower()
+            rel_low = str(fp.relative_to(dest_dir)).lower()
+            if any(skip in rel_low for skip in ("node_modules/", "test/", "tests/", "locales/")):
+                continue
+            score = 0
+            if app_low in low or "icon" in low or "logo" in low:
+                score += 20
+            if fp.suffix.lower() == ".svg":
+                score += 15
+            elif "512" in rel_low or "256" in rel_low:
+                score += 12
+            elif "128" in rel_low or "scalable" in rel_low:
+                score += 10
+            try:
+                size = fp.stat().st_size
+            except OSError:
+                size = 0
+            candidates.append((score, size, fp))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda t: (-t[0], -t[1], str(t[2])))
+    return candidates[0][2]
+
+
+def _quote_desktop_exec(path_str: str) -> str:
+    if any(ch in path_str for ch in (" ", "\t", '"', "'")):
+        escaped = path_str.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return path_str
+
+
+def _refresh_desktop_database(apps_dir: Path) -> None:
+    """Best-effort refresh of XDG / KDE desktop launcher caches (never fails install)."""
+    if os.environ.get("ORBO_DATA_DIR") or os.environ.get("ORBO_APPLICATIONS_DIR"):
+        return
+    udd = shutil.which("update-desktop-database")
+    if udd:
+        try:
+            subprocess.run([udd, str(apps_dir)], check=False, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def _maybe_install_desktop_entry(
+    *,
+    app_name: str,
+    dest_dir: Path,
+    exec_path: Path,
+    paths: AppPaths,
+    is_appimage: bool = False,
+    exec_prefix: str = "",
+) -> tuple[Path, TrackedFile] | None:
+    """Create a FreeDesktop .desktop launcher (KDE Plasma / GNOME / XDG) for GUI desktop apps."""
+    if not _is_gui_desktop_app(dest_dir, app_name, is_appimage=is_appimage):
+        return None
+
+    apps_dir = paths.applications_dir
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    desktop_path = apps_dir / f"orbo-{app_name}.desktop"
+
+    # Look for a bundled .desktop file to preserve Name, Comment, Categories, MimeType, StartupWMClass
+    bundled_desktops = list(dest_dir.glob("*.desktop"))
+    if not bundled_desktops and (dest_dir / "share" / "applications").is_dir():
+        bundled_desktops = list((dest_dir / "share" / "applications").glob("*.desktop"))
+
+    icon_file = _find_app_icon(dest_dir, app_name)
+    icon_val = str(icon_file) if icon_file else app_name
+    display_name = app_name.replace("-", " ").replace("_", " ").title()
+    exec_cmd = f"{exec_prefix}{_quote_desktop_exec(str(exec_path))} %U"
+
+    fields: dict[str, str] = {
+        "Type": "Application",
+        "Name": display_name,
+        "Comment": f"{display_name} (installed by orbo)",
+        "Exec": exec_cmd,
+        "Icon": icon_val,
+        "Terminal": "false",
+        "Categories": "Utility;",
+        "StartupNotify": "true",
+        "StartupWMClass": app_name,
+    }
+
+    if bundled_desktops:
+        try:
+            raw_lines = bundled_desktops[0].read_text(encoding="utf-8", errors="replace").splitlines()
+            in_entry = False
+            for ln in raw_lines:
+                stripped = ln.strip()
+                if stripped.startswith("["):
+                    in_entry = stripped == "[Desktop Entry]"
+                    continue
+                if not in_entry or "=" not in stripped or stripped.startswith("#"):
+                    continue
+                k, v = stripped.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if k in {"Name", "GenericName", "Comment", "Categories", "MimeType", "Keywords", "StartupWMClass", "Terminal"} and v:
+                    fields[k] = v
+                elif k == "Icon" and v and icon_file is None:
+                    fields["Icon"] = v
+        except OSError:
+            pass
+
+    lines = ["[Desktop Entry]"]
+    for key in ("Type", "Name", "GenericName", "Comment", "Exec", "Icon", "Terminal", "Categories", "MimeType", "Keywords", "StartupNotify", "StartupWMClass"):
+        if key in fields and fields[key]:
+            lines.append(f"{key}={fields[key]}")
+    desktop_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(desktop_path, 0o644)
+    _refresh_desktop_database(apps_dir)
+    return desktop_path, _snapshot_file(desktop_path, "desktop")
+
+
+def _cleanup_stale_bin_symlinks(
+    registry: Registry,
+    *,
+    app_name: str,
+    manager: str,
+    dest_dir: Path,
+    new_bin_paths: list[str],
+) -> None:
+    """Remove obsolete symlinks in bin_dir left over from an earlier version of the same install."""
+    prev = registry.find_existing_by_identity(name=app_name, manager=manager, package_name=app_name)
+    if not prev or not prev.bin_paths:
+        return
+    keep = set(new_bin_paths)
+    old_roots = [str(dest_dir)]
+    if prev.install_path and prev.install_path not in old_roots:
+        old_roots.append(prev.install_path)
+    for old_bp in prev.bin_paths:
+        if old_bp in keep:
+            continue
+        link = Path(old_bp)
+        if not link.is_symlink():
+            continue
+        try:
+            target_str = os.readlink(link)
+        except OSError:
+            continue
+        if any(target_str.startswith(r) for r in old_roots):
+            link.unlink(missing_ok=True)
+
+
+def _extract_appimage_no_fuse(appimage_file: Path, dest_dir: Path) -> Path | None:
+    """Extract a Type 2 AppImage via `--appimage-extract` so it runs natively without libfuse2 or sudo."""
+    try:
+        if appimage_file.stat().st_size <= 4096:
+            return None
+    except OSError:
+        return None
+    with tempfile.TemporaryDirectory(prefix="orbo-appimage-extract-") as tmp:
+        stage = Path(tmp)
+        try:
+            proc = subprocess.run(
+                [str(appimage_file), "--appimage-extract"],
+                cwd=str(stage),
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        sq_root = stage / "squashfs-root"
+        app_run = sq_root / "AppRun"
+        if proc.returncode != 0 or not sq_root.is_dir() or not app_run.exists():
+            return None
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir)
+        dest_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(sq_root), str(dest_dir))
+        # Strip any setuid/setgid bits across extracted AppImage tree
+        for root, _, fnames in os.walk(dest_dir):
+            for fn in fnames:
+                fp = Path(root) / fn
+                if fp.is_symlink():
+                    continue
+                try:
+                    st_mode = fp.lstat().st_mode
+                    if st_mode & 0o6000:
+                        os.chmod(fp, st_mode & 0o0755)
+                except OSError:
+                    pass
+        final_run = dest_dir / "AppRun"
+        if not final_run.is_symlink():
+            os.chmod(final_run, 0o755)
+        return final_run
 
 
 def _install_appimage(
@@ -263,8 +569,10 @@ def _install_appimage(
     if name_override:
         dest_file = paths.apps_dir / f"{app_name}.AppImage"
     link_path = paths.bin_dir / app_name
+    fuse2_ok = has_libfuse2()
 
     if dry_run:
+        note = "" if fuse2_ok else " (libfuse.so.2 not detected — would extract via --appimage-extract to run without FUSE2)"
         return InstallResult(
             ok=True,
             dry_run=True,
@@ -273,7 +581,7 @@ def _install_appimage(
             manager="appimage",
             install_path=str(dest_file),
             bin_paths=[str(link_path)],
-            message=f"[dry-run] Would copy AppImage to {dest_file}, chmod 0755, and symlink {link_path}.",
+            message=f"[dry-run] Would copy AppImage to {dest_file}, chmod 0755, and symlink {link_path}{note}.",
             instructions=_maybe_ensure_path(paths, config, dry_run=True),
         )
 
@@ -283,9 +591,39 @@ def _install_appimage(
     if src.resolve() != dest_file.resolve():
         shutil.copy2(src, dest_file)
     os.chmod(dest_file, 0o755)
-    _create_symlink(dest_file, link_path)
+
+    extracted_dir: Path | None = None
+    app_run: Path | None = None
+    if not fuse2_ok:
+        candidate_dir = paths.managed_apps_dir / app_name
+        app_run = _extract_appimage_no_fuse(dest_file, candidate_dir)
+        if app_run is not None:
+            extracted_dir = candidate_dir
+
+    exec_target = app_run if app_run is not None else dest_file
+    _create_symlink(exec_target, link_path)
 
     files = [_snapshot_file(dest_file, "appimage"), _snapshot_file(link_path, "symlink")]
+    if app_run is not None:
+        files.append(_snapshot_file(app_run, "binary"))
+
+    metadata: dict[str, Any] = {"arch": detected.arch}
+    desktop_entry_path: Path | None = None
+    if extracted_dir is not None:
+        metadata["extracted_dir"] = str(extracted_dir)
+        metadata["fuse2_fallback"] = "extracted"
+        desktop_info = _maybe_install_desktop_entry(
+            app_name=app_name,
+            dest_dir=extracted_dir,
+            exec_path=link_path,
+            paths=paths,
+            is_appimage=True,
+        )
+        if desktop_info is not None:
+            desktop_entry_path, desktop_tf = desktop_info
+            files.append(desktop_tf)
+            metadata["desktop_entry"] = str(desktop_entry_path)
+
     rec = _upsert_record(
         registry,
         name=app_name,
@@ -300,15 +638,23 @@ def _install_appimage(
         aliases=[strip_ext_alias(src.name), app_name],
         source_sha256=src_sha,
         files=files,
-        metadata={"arch": detected.arch},
+        metadata=metadata,
     )
 
     instructions = _maybe_ensure_path(paths, config, dry_run=False)
-    instructions.append(f"Launch with `{app_name}` (symlinked to {dest_file}).")
-    if not (shutil.which("fusermount3") or shutil.which("fusermount")):
+    if extracted_dir is not None:
         instructions.append(
-            "FUSE was not detected; if the AppImage fails to mount, run it with `--appimage-extract-and-run`."
+            f"libfuse.so.2 was not detected; extracted AppImage to {extracted_dir} so `{app_name}` runs natively with no FUSE2 or sudo."
         )
+        if desktop_entry_path is not None:
+            instructions.append(f"Installed desktop launcher: {desktop_entry_path} (available in KDE/GNOME app menu).")
+    else:
+        instructions.append(f"Launch with `{app_name}` (symlinked to {dest_file}).")
+        if not fuse2_ok:
+            instructions.append(
+                "libfuse.so.2 was not detected (Type 2 AppImages cannot mount via FUSE without libfuse2). "
+                "Run with `APPIMAGE_EXTRACT_AND_RUN=1`, prefer a Linux `.tar.gz`/Flatpak release, or install `libfuse2t64`."
+            )
     return InstallResult(
         ok=True,
         name=app_name,
@@ -317,7 +663,11 @@ def _install_appimage(
         install_id=rec.id,
         install_path=str(dest_file),
         bin_paths=[str(link_path)],
-        message=f"Installed AppImage '{app_name}' and linked `{link_path}`.",
+        message=(
+            f"Installed AppImage '{app_name}' (extracted without FUSE2) and linked `{link_path}`."
+            if extracted_dir is not None
+            else f"Installed AppImage '{app_name}' and linked `{link_path}`."
+        ),
         instructions=instructions,
     )
 
@@ -509,7 +859,7 @@ def _install_archive(
             installed_exe = dest_dir / rel
             if not installed_exe.exists():
                 continue
-            if not (installed_exe.stat().st_mode & 0o111):
+            if not installed_exe.is_symlink() and not (installed_exe.stat().st_mode & 0o111):
                 os.chmod(installed_exe, (installed_exe.stat().st_mode & 0o0755) | 0o0755)
             cmd_name = safe_name(exe.name)
             link_path = paths.bin_dir / cmd_name
@@ -518,6 +868,33 @@ def _install_archive(
             aliases.append(cmd_name)
             tracked.append(_snapshot_file(installed_exe, "binary"))
             tracked.append(_snapshot_file(link_path, "symlink"))
+
+        _cleanup_stale_bin_symlinks(
+            registry,
+            app_name=app_name,
+            manager=override_manager or "archive",
+            dest_dir=dest_dir,
+            new_bin_paths=bin_paths,
+        )
+
+        metadata: dict[str, Any] = {}
+        desktop_entry_path: Path | None = None
+        if bin_paths:
+            primary_link = next(
+                (Path(p) for p in bin_paths if Path(p).name.lower() == app_name.lower()),
+                Path(bin_paths[0]),
+            )
+            desktop_info = _maybe_install_desktop_entry(
+                app_name=app_name,
+                dest_dir=dest_dir,
+                exec_path=primary_link,
+                paths=paths,
+                is_appimage=False,
+            )
+            if desktop_info is not None:
+                desktop_entry_path, desktop_tf = desktop_info
+                tracked.append(desktop_tf)
+                metadata["desktop_entry"] = str(desktop_entry_path)
 
         rec = _upsert_record(
             registry,
@@ -533,11 +910,14 @@ def _install_archive(
             aliases=aliases,
             source_sha256=src_sha,
             files=tracked,
+            metadata=metadata,
         )
 
     instructions = _maybe_ensure_path(paths, config, dry_run=False)
     cmd_names = ", ".join(f"`{Path(p).name}`" for p in bin_paths)
     instructions.append(f"Installed command(s): {cmd_names}")
+    if desktop_entry_path is not None:
+        instructions.append(f"Installed desktop launcher: {desktop_entry_path} (available in KDE/GNOME app menu).")
     return InstallResult(
         ok=True,
         name=app_name,
@@ -554,6 +934,7 @@ def _install_archive(
 def _install_deb(
     detected: DetectedFile,
     paths: AppPaths,
+    config: Config,
     registry: Registry,
     *,
     name_override: str | None,
@@ -640,6 +1021,11 @@ def _install_deb(
         files=[],
         metadata={"deb_arch": deb_arch},
     )
+    instructions = [f"Managed with apt/dpkg; verify anytime with `orbo verify {app_name}`."]
+    extra_dirs = detect_deb_extra_bin_dirs(pkg_name)
+    if extra_dirs:
+        path_res = ensure_path_entries(extra_dirs, dry_run=False, auto_modify=config.auto_add_path)
+        instructions.extend(path_res.instructions)
     return InstallResult(
         ok=True,
         name=app_name,
@@ -647,7 +1033,7 @@ def _install_deb(
         manager="apt",
         install_id=rec.id,
         message=f"Installed Debian package '{pkg_name}' ({detected.version or 'unknown version'}).",
-        instructions=[f"Managed with apt/dpkg; verify anytime with `orbo verify {app_name}`."],
+        instructions=instructions,
     )
 
 
@@ -822,7 +1208,7 @@ def _finalize_extracted_dir(
         source_sha256=sha256_file(src),
         files=tracked,
     )
-    instructions = _maybe_ensure_path(paths, config, dry_run=False)
+    instructions = _maybe_ensure_path(paths, config, dry_run=False, manager=manager)
     return InstallResult(
         ok=True,
         name=app_name,
@@ -910,7 +1296,14 @@ def _install_python_artifact(
         return InstallResult(ok=True, name=app_name, version=detected.version, manager="wheel", install_id=rec.id, install_path=str(venv_dir), bin_paths=bin_paths, message=f"Installed '{app_name}' into isolated venv {venv_dir}.", instructions=_maybe_ensure_path(paths, config, dry_run=False))
 
     if dry_run:
-        return InstallResult(ok=True, dry_run=True, name=app_name, manager=mgr, message=f"[dry-run] Would run: {' '.join(cmd)}")
+        return InstallResult(
+            ok=True,
+            dry_run=True,
+            name=app_name,
+            manager=mgr,
+            message=f"[dry-run] Would run: {' '.join(cmd)}",
+            instructions=_maybe_ensure_path(paths, config, dry_run=True, manager=mgr),
+        )
     proc = _run_cmd(cmd)
     if proc.returncode != 0:
         return InstallResult(ok=False, name=app_name, manager=mgr, reason=_last_error_line(proc), suggestion=f"Try running manually: {' '.join(cmd)}")
@@ -921,7 +1314,7 @@ def _install_python_artifact(
         install_path=None, bin_paths=[], aliases=[app_name, pkg],
         source_sha256=sha256_file(src) if src.is_file() else None, files=[],
     )
-    return InstallResult(ok=True, name=app_name, version=detected.version, manager=mgr, install_id=rec.id, message=f"Installed Python package '{pkg}' via {mgr}.", instructions=_maybe_ensure_path(paths, config, dry_run=False))
+    return InstallResult(ok=True, name=app_name, version=detected.version, manager=mgr, install_id=rec.id, message=f"Installed Python package '{pkg}' via {mgr}.", instructions=_maybe_ensure_path(paths, config, dry_run=False, manager=mgr))
 
 
 def _install_node_artifact(
@@ -942,10 +1335,28 @@ def _install_node_artifact(
     src = Path(detected.path).resolve()
     cmd = [npm, "install", "-g", "--prefix", prefix, str(src)]
     if dry_run:
-        return InstallResult(ok=True, dry_run=True, name=app_name, manager="npm", message=f"[dry-run] Would run: {' '.join(cmd)}")
+        return InstallResult(
+            ok=True,
+            dry_run=True,
+            name=app_name,
+            manager="npm",
+            message=f"[dry-run] Would run: {' '.join(cmd)}",
+            instructions=_maybe_ensure_path(paths, config, dry_run=True, manager="npm"),
+        )
+    runtime_notes: list[str] = []
+    updated_rt, note = _maybe_auto_update_runtime("node_pkg", paths, config, registry, force=False)
+    if note:
+        runtime_notes.append(note)
     proc = _run_cmd(cmd)
+    if proc.returncode != 0 and not updated_rt:
+        if _looks_like_runtime_version_error(f"{proc.stderr or ''}\n{proc.stdout or ''}"):
+            did_upd, note = _maybe_auto_update_runtime("node_pkg", paths, config, registry, force=True)
+            if did_upd:
+                if note:
+                    runtime_notes.append(note)
+                proc = _run_cmd(cmd)
     if proc.returncode != 0:
-        return InstallResult(ok=False, name=app_name, manager="npm", reason=_last_error_line(proc), suggestion=f"Try running: {' '.join(cmd)}")
+        return InstallResult(ok=False, name=app_name, manager="npm", reason=_last_error_line(proc), suggestion=f"Try running: {' '.join(cmd)}", warnings=runtime_notes)
     pkg = detected.details.get("package_name") or app_name
     rec = _upsert_record(
         registry, name=app_name, version=detected.version, manager="npm", install_kind="node_pkg",
@@ -954,11 +1365,12 @@ def _install_node_artifact(
         source_sha256=sha256_file(src) if src.is_file() else None, files=[],
         metadata={"npm_prefix": prefix},
     )
-    return InstallResult(ok=True, name=app_name, version=detected.version, manager="npm", install_id=rec.id, message=f"Installed Node package '{pkg}' via npm (prefix: {prefix}).", instructions=_maybe_ensure_path(paths, config, dry_run=False))
+    return InstallResult(ok=True, name=app_name, version=detected.version, manager="npm", install_id=rec.id, message=f"Installed Node package '{pkg}' via npm (prefix: {prefix}).", instructions=[*runtime_notes, *_maybe_ensure_path(paths, config, dry_run=False, manager="npm")])
 
 
 def _install_flatpak_file(
     detected: DetectedFile,
+    paths: AppPaths,
     config: Config,
     registry: Registry,
     *,
@@ -973,7 +1385,14 @@ def _install_flatpak_file(
     scope = "--user" if config.prefer_user_scope else "--system"
     cmd = [fp, "install", scope, "-y", str(Path(detected.path).resolve())]
     if dry_run:
-        return InstallResult(ok=True, dry_run=True, name=app_name, manager="flatpak", message=f"[dry-run] Would run: {' '.join(cmd)}")
+        return InstallResult(
+            ok=True,
+            dry_run=True,
+            name=app_name,
+            manager="flatpak",
+            message=f"[dry-run] Would run: {' '.join(cmd)}",
+            instructions=_maybe_ensure_path(paths, config, dry_run=True, manager="flatpak"),
+        )
     proc = _run_cmd(cmd)
     if proc.returncode != 0:
         return InstallResult(ok=False, name=app_name, manager="flatpak", reason=_last_error_line(proc), suggestion="Ensure Flathub remote is added: flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo")
@@ -983,11 +1402,21 @@ def _install_flatpak_file(
         install_path=None, bin_paths=[], aliases=[app_name],
         source_sha256=sha256_file(Path(detected.path)), files=[], metadata={"scope": scope},
     )
-    return InstallResult(ok=True, name=app_name, version=detected.version, manager="flatpak", install_id=rec.id, message=f"Installed Flatpak '{app_name}'.")
+    return InstallResult(
+        ok=True,
+        name=app_name,
+        version=detected.version,
+        manager="flatpak",
+        install_id=rec.id,
+        message=f"Installed Flatpak '{app_name}'.",
+        instructions=_maybe_ensure_path(paths, config, dry_run=False, manager="flatpak"),
+    )
 
 
 def _install_snap_file(
     detected: DetectedFile,
+    paths: AppPaths,
+    config: Config,
     registry: Registry,
     *,
     name_override: str | None,
@@ -1004,7 +1433,14 @@ def _install_snap_file(
         return InstallResult(ok=False, name=app_name, manager="snap", reason="Installing a .snap requires root/sudo privileges.", suggestion=f"Run manually: sudo snap install {detected.path}")
     cmd = [*prefix, snap, "install", str(Path(detected.path).resolve())]
     if dry_run:
-        return InstallResult(ok=True, dry_run=True, name=app_name, manager="snap", message=f"[dry-run] Would run: {' '.join(cmd)}")
+        return InstallResult(
+            ok=True,
+            dry_run=True,
+            name=app_name,
+            manager="snap",
+            message=f"[dry-run] Would run: {' '.join(cmd)}",
+            instructions=_maybe_ensure_path(paths, config, dry_run=True, manager="snap"),
+        )
     proc = _run_cmd(cmd)
     if proc.returncode != 0:
         return InstallResult(
@@ -1020,12 +1456,21 @@ def _install_snap_file(
         install_path=None, bin_paths=[], aliases=[app_name],
         source_sha256=sha256_file(Path(detected.path)), files=[],
     )
-    return InstallResult(ok=True, name=app_name, version=detected.version, manager="snap", install_id=rec.id, message=f"Installed Snap '{app_name}'.")
+    return InstallResult(
+        ok=True,
+        name=app_name,
+        version=detected.version,
+        manager="snap",
+        install_id=rec.id,
+        message=f"Installed Snap '{app_name}'.",
+        instructions=_maybe_ensure_path(paths, config, dry_run=False, manager="snap"),
+    )
 
 
 def _install_shell_script(
     detected: DetectedFile,
     paths: AppPaths,
+    config: Config,
     registry: Registry,
     *,
     name_override: str | None,
@@ -1073,6 +1518,7 @@ def _install_shell_script(
             )
 
     src_sha = sha256_file(src)
+    before_bins = snapshot_script_bin_dirs(paths)
     proc = _run_cmd(["sh", str(src)])
     if proc.returncode != 0:
         return InstallResult(
@@ -1083,6 +1529,22 @@ def _install_shell_script(
             suggestion="Inspect the script output above and verify prerequisites.",
             warnings=risk_warnings,
         )
+    new_dirs, new_hooks = detect_new_script_shell_env(
+        before_bins,
+        paths,
+        stdout=proc.stdout,
+        stderr=proc.stderr,
+    )
+    instructions: list[str] = []
+    if new_dirs or new_hooks:
+        path_res = ensure_path_entries(
+            new_dirs,
+            hooks=new_hooks,
+            dry_run=False,
+            auto_modify=config.auto_add_path,
+        )
+        instructions.extend(path_res.instructions)
+
     saved_copy = paths.managed_apps_dir / app_name / src.name
     saved_copy.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, saved_copy)
@@ -1111,6 +1573,7 @@ def _install_shell_script(
         install_id=rec.id,
         install_path=str(saved_copy),
         message=f"Executed shell installer script '{src.name}' and archived its copy for audit.",
+        instructions=instructions,
         warnings=risk_warnings,
     )
 
@@ -1176,20 +1639,20 @@ def _dispatch_detected_file(
             dry_run=dry_run, allow_scripts=allow_scripts, no_sudo=no_sudo, confirm_prompter=confirm_prompter,
         )
     if kind == "deb":
-        return _install_deb(detected, paths, registry, name_override=name_override, source_url=source_url, dry_run=dry_run, no_sudo=no_sudo)
+        return _install_deb(detected, paths, config, registry, name_override=name_override, source_url=source_url, dry_run=dry_run, no_sudo=no_sudo)
     if kind == "rpm":
         return _install_rpm(detected, paths, config, registry, name_override=name_override, source_url=source_url, dry_run=dry_run, no_sudo=no_sudo)
     if kind in {"flatpak", "flatpakbundle", "flatpakref"}:
-        return _install_flatpak_file(detected, config, registry, name_override=name_override, source_url=source_url, dry_run=dry_run)
+        return _install_flatpak_file(detected, paths, config, registry, name_override=name_override, source_url=source_url, dry_run=dry_run)
     if kind == "snap":
-        return _install_snap_file(detected, registry, name_override=name_override, source_url=source_url, dry_run=dry_run, no_sudo=no_sudo)
+        return _install_snap_file(detected, paths, config, registry, name_override=name_override, source_url=source_url, dry_run=dry_run, no_sudo=no_sudo)
     if kind in {"wheel", "pyz", "python_dir"}:
         return _install_python_artifact(detected, paths, config, registry, name_override=name_override, source_url=source_url, dry_run=dry_run)
     if kind in {"node_pkg", "node_dir"}:
         return _install_node_artifact(detected, paths, config, registry, name_override=name_override, source_url=source_url, dry_run=dry_run)
     if kind == "script":
         return _install_shell_script(
-            detected, paths, registry, name_override=name_override, source_url=source_url,
+            detected, paths, config, registry, name_override=name_override, source_url=source_url,
             dry_run=dry_run, allow_scripts=allow_scripts, confirm_prompter=confirm_prompter,
         )
     if kind in {"containerfile", "compose", "k8s_manifest", "k8s_kustomize", "helm_chart"}:
@@ -1301,6 +1764,101 @@ def install_local_path(
     )
 
 
+_MANAGER_RUNTIME_NAMES: dict[str, tuple[str, ...]] = {
+    "npm": ("node", "nodejs"),
+    "node_pkg": ("node", "nodejs"),
+    "uv": ("uv",),
+    "pipx": ("pipx",),
+    "pixi": ("pixi",),
+}
+_RUNTIME_AUTOUPDATE_TTL_SECONDS = 6 * 3600
+_RUNTIME_VERSION_ERROR_RE = re.compile(
+    r"(?:EBADENGINE|Unsupported engine|requires\s+(?:a\s+)?Node(?:\.js)?\b|"
+    r"Cannot find module .*npm-cli\.js|Requires-Python|rustc\s+[0-9.]+\s+is not supported)",
+    re.IGNORECASE,
+)
+
+
+def _npm_has_explicit_version(spec: str) -> bool:
+    s = spec.strip()
+    if s.startswith("@"):
+        return s.count("@") >= 2
+    return "@" in s
+
+
+def _py_has_explicit_version(spec: str) -> bool:
+    return any(op in spec for op in ("==", ">=", "<=", "~=", "!=", "@"))
+
+
+def _looks_like_runtime_version_error(output: str) -> bool:
+    return bool(_RUNTIME_VERSION_ERROR_RE.search(output or ""))
+
+
+def _maybe_auto_update_runtime(
+    mgr: str,
+    paths: AppPaths,
+    config: Config,
+    registry: Registry,
+    *,
+    force: bool = False,
+    no_sudo: bool = False,
+    offline: bool = False,
+) -> tuple[bool, str | None]:
+    """Auto-update an orbo-managed runtime (e.g., Node.js for npm) unless pinned or disabled."""
+    if not config.auto_update or offline:
+        return False, None
+    runtime_names = _MANAGER_RUNTIME_NAMES.get(mgr)
+    if not runtime_names:
+        return False, None
+
+    rec: TrackedInstall | None = None
+    for candidate in registry.list_installs():
+        names = {candidate.name.lower(), (candidate.package_name or "").lower()}
+        if names & set(runtime_names):
+            rec = candidate
+            break
+    if rec is None or rec.metadata.get("pinned_version"):
+        return False, None
+
+    cache_file = paths.cache_dir / "runtime_autoupdate.json"
+    now = time.time()
+    cache_data: dict[str, float] = {}
+    try:
+        if cache_file.exists():
+            raw = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cache_data = {str(k): float(v) for k, v in raw.items()}
+    except (OSError, json.JSONDecodeError, ValueError):
+        cache_data = {}
+
+    last_checked = cache_data.get(rec.id, 0.0)
+    if not force and (now - last_checked) < _RUNTIME_AUTOUPDATE_TTL_SECONDS:
+        return False, None
+
+    cache_data[rec.id] = now
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps(cache_data), encoding="utf-8")
+    except OSError:
+        pass
+
+    from .updater import update_installs
+
+    items = update_installs(
+        [rec],
+        paths,
+        config,
+        registry,
+        dry_run=False,
+        offline=False,
+        no_sudo=no_sudo,
+    )
+    if items and items[0].status == "updated":
+        upd = items[0]
+        return True, f"Auto-updated orbo-managed '{rec.name}' ({upd.old_version or '?'} -> {upd.new_version or 'latest'})."
+    return False, None
+
+
 def _install_via_manager_pkg(
     route: RouteCandidate,
     paths: AppPaths,
@@ -1311,11 +1869,16 @@ def _install_via_manager_pkg(
     source_url: str,
     dry_run: bool,
     no_sudo: bool,
+    exact_version: bool = False,
+    no_auto_update: bool = False,
+    offline: bool = False,
 ) -> InstallResult:
     mgr = resolve_manager_alias(route.manager)
     pkg = route.package_name or route.target
+    target_spec = route.target or pkg
     app_name = safe_name(name_override or pkg)
     prefix = _sudo_prefix(no_sudo=no_sudo)
+    pinned_ver = route.metadata.get("pinned_version") or (route.version if exact_version else None)
 
     if mgr == "apt":
         if prefix is None:
@@ -1329,14 +1892,24 @@ def _install_via_manager_pkg(
             return InstallResult(ok=False, name=app_name, manager="snap", reason="snap install requires sudo.", suggestion=f"Run: sudo snap install {pkg}")
         cmd = [*prefix, "snap", "install", pkg]
     elif mgr == "uv":
-        cmd = ["uv", "tool", "install", pkg]
+        if exact_version or _py_has_explicit_version(target_spec):
+            cmd = ["uv", "tool", "install", target_spec]
+        else:
+            cmd = ["uv", "tool", "install", "--upgrade", target_spec]
     elif mgr == "pipx":
-        cmd = ["pipx", "install", pkg]
+        if exact_version or _py_has_explicit_version(target_spec):
+            cmd = ["pipx", "install", target_spec]
+        else:
+            cmd = ["pipx", "install", "--force", target_spec]
     elif mgr == "npm":
         npm_prefix = config.npm_prefix or str(paths.bin_dir.parent)
-        cmd = ["npm", "install", "-g", "--prefix", npm_prefix, pkg]
+        npm_spec = target_spec if (exact_version or _npm_has_explicit_version(target_spec)) else f"{target_spec}@latest"
+        cmd = ["npm", "install", "-g", "--prefix", npm_prefix, npm_spec]
     elif mgr == "cargo":
-        cmd = ["cargo", "install", pkg]
+        if pinned_ver:
+            cmd = ["cargo", "install", pkg, "--version", str(pinned_ver)]
+        else:
+            cmd = ["cargo", "install", pkg]
     elif mgr == "brew":
         cmd = ["brew", "install", pkg]
     elif mgr == "pixi":
@@ -1352,10 +1925,30 @@ def _install_via_manager_pkg(
             manager=mgr,
             chosen_route=route,
             message=f"Would run: {' '.join(cmd)}",
-            instructions=_maybe_ensure_path(paths, config, dry_run=True),
+            instructions=_maybe_ensure_path(paths, config, dry_run=True, manager=mgr),
         )
 
+    runtime_notes: list[str] = []
+    updated_runtime = False
+    if not no_auto_update and not exact_version:
+        updated_runtime, note = _maybe_auto_update_runtime(
+            mgr, paths, config, registry, force=False, no_sudo=no_sudo, offline=offline,
+        )
+        if note:
+            runtime_notes.append(note)
+
     proc = _run_cmd(cmd)
+    if proc.returncode != 0 and not updated_runtime and not no_auto_update and not exact_version:
+        combined_err = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+        if _looks_like_runtime_version_error(combined_err):
+            did_upd, note = _maybe_auto_update_runtime(
+                mgr, paths, config, registry, force=True, no_sudo=no_sudo, offline=offline,
+            )
+            if did_upd:
+                if note:
+                    runtime_notes.append(note)
+                proc = _run_cmd(cmd)
+
     if proc.returncode != 0:
         return InstallResult(
             ok=False,
@@ -1364,6 +1957,7 @@ def _install_via_manager_pkg(
             chosen_route=route,
             reason=f"{mgr} installation failed: {_last_error_line(proc)}",
             suggestion=f"Try running manually: {' '.join(cmd)}",
+            warnings=runtime_notes,
         )
 
     metadata: dict[str, Any] = {}
@@ -1371,6 +1965,8 @@ def _install_via_manager_pkg(
         metadata["scope"] = "--user" if config.prefer_user_scope else "--system"
     if mgr == "npm":
         metadata["npm_prefix"] = config.npm_prefix or str(paths.bin_dir.parent)
+    if pinned_ver:
+        metadata["pinned_version"] = str(pinned_ver)
 
     rec = _upsert_record(
         registry,
@@ -1388,7 +1984,12 @@ def _install_via_manager_pkg(
         files=[],
         metadata=metadata,
     )
-    instructions = _maybe_ensure_path(paths, config, dry_run=False)
+    instructions = [*runtime_notes, *_maybe_ensure_path(paths, config, dry_run=False, manager=mgr)]
+    if mgr == "apt":
+        extra_dirs = detect_deb_extra_bin_dirs(pkg)
+        if extra_dirs:
+            path_res = ensure_path_entries(extra_dirs, dry_run=False, auto_modify=config.auto_add_path)
+            instructions.extend(path_res.instructions)
     return InstallResult(
         ok=True,
         name=app_name,
@@ -1412,20 +2013,33 @@ def install_route(
     dry_run: bool = False,
     allow_scripts: bool = False,
     no_sudo: bool = False,
+    exact_version: bool = False,
+    no_auto_update: bool = False,
+    offline: bool = False,
     confirm_prompter: ConfirmPrompter | None = None,
     candidates: list[RouteCandidate] | None = None,
     warnings: list[str] | None = None,
     tie_auto_resolved: bool = False,
 ) -> InstallResult:
     """Execute a pre-selected `RouteCandidate` (package manager or download URL)."""
-    effective_source = source_url or str(chosen.metadata.get("source_url") or chosen.target)
+    canonical_source = str(chosen.metadata.get("source_url")) if (chosen.metadata.get("source_url") and not exact_version) else None
+    effective_source = canonical_source or source_url or chosen.target
     all_candidates = candidates if candidates is not None else [chosen]
     all_warnings = list(warnings or [])
 
     if chosen.kind == "manager_pkg":
         res = _install_via_manager_pkg(
-            chosen, paths, config, registry,
-            name_override=name_override, source_url=effective_source, dry_run=dry_run, no_sudo=no_sudo,
+            chosen,
+            paths,
+            config,
+            registry,
+            name_override=name_override,
+            source_url=effective_source,
+            dry_run=dry_run,
+            no_sudo=no_sudo,
+            exact_version=exact_version,
+            no_auto_update=no_auto_update,
+            offline=offline,
         )
         res.candidates = all_candidates
         res.warnings = [*all_warnings, *res.warnings]
@@ -1486,10 +2100,14 @@ def install_route(
         res.candidates = all_candidates
         res.warnings = [*all_warnings, *res.warnings]
         res.tie_auto_resolved = tie_auto_resolved
-        if res.ok and res.install_id and chosen.metadata.get("repo"):
+        if res.ok and res.install_id and chosen.metadata:
             rec = registry.get_install(res.install_id)
             if rec:
                 rec.metadata.update(chosen.metadata)
+                if exact_version and (res.version or chosen.version):
+                    rec.metadata["pinned_version"] = res.version or chosen.version
+                elif not exact_version:
+                    rec.metadata.pop("pinned_version", None)
                 registry.upsert_install(rec)
         return res
 
@@ -1508,6 +2126,8 @@ def install_from_url(
     offline: bool = False,
     allow_scripts: bool = False,
     no_sudo: bool = False,
+    exact_version: bool = False,
+    no_auto_update: bool = False,
     tie_prompter: TiePrompter | None = None,
     confirm_prompter: ConfirmPrompter | None = None,
 ) -> InstallResult:
@@ -1536,7 +2156,7 @@ def install_from_url(
             confirm_prompter=confirm_prompter,
         )
 
-    candidates, warnings = analyze_url_routes(url, config, offline=offline)
+    candidates, warnings = analyze_url_routes(url, config, offline=offline, exact_version=exact_version)
     if not candidates:
         is_portal_like = not parsed.path or parsed.path == "/" or any(
             tok in parsed.path.lower() for tok in ("/login", "/signin", "/console", "/portal", "/dashboard")
@@ -1618,6 +2238,9 @@ def install_from_url(
         dry_run=dry_run,
         allow_scripts=allow_scripts,
         no_sudo=no_sudo,
+        exact_version=exact_version,
+        no_auto_update=no_auto_update,
+        offline=offline,
         confirm_prompter=confirm_prompter,
         candidates=candidates,
         warnings=warnings,
@@ -1635,7 +2258,24 @@ def install_target(
     """Install either a URL or local path automatically."""
     raw = target.strip()
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw):
-        return install_from_url(raw, paths, config, registry, **kwargs)
+        return install_from_url(
+            raw,
+            paths,
+            config,
+            registry,
+            name_override=kwargs.get("name_override"),
+            prefer=kwargs.get("prefer"),
+            prompt_on_tie=kwargs.get("prompt_on_tie"),
+            on_tie=kwargs.get("on_tie"),
+            dry_run=kwargs.get("dry_run", False),
+            offline=kwargs.get("offline", False),
+            allow_scripts=kwargs.get("allow_scripts", False),
+            no_sudo=kwargs.get("no_sudo", False),
+            exact_version=kwargs.get("exact_version", False),
+            no_auto_update=kwargs.get("no_auto_update", False),
+            tie_prompter=kwargs.get("tie_prompter"),
+            confirm_prompter=kwargs.get("confirm_prompter"),
+        )
     return install_local_path(
         raw,
         paths,
@@ -1663,10 +2303,12 @@ def remove_tracked_install(
     *,
     dry_run: bool = False,
     no_sudo: bool = False,
+    skip_paths: set[str] | None = None,
 ) -> InstallResult:
     """Cleanly uninstall a tracked installation and remove it from the registry."""
     mgr = record.manager
     pkg = record.package_name or record.name
+    protected = {str(Path(p)) for p in (skip_paths or ())}
 
     if record.install_kind in {"container_image", "compose", "k8s_manifest", "k8s_kustomize", "helm_chart"}:
         from .containers import remove_container_install
@@ -1674,18 +2316,32 @@ def remove_tracked_install(
         return remove_container_install(record, registry, dry_run=dry_run)
 
     if record.install_kind in {"appimage", "binary", "archive", "rpm_extracted", "pyz", "script", "wheel"} and record.install_path:
-        targets = [Path(record.install_path), *(Path(p) for p in record.bin_paths)]
+        extra_desktops = [Path(tf.path) for tf in record.files if tf.kind == "desktop" and str(Path(tf.path)) not in protected]
+        extracted_dir_meta = record.metadata.get("extracted_dir") if isinstance(record.metadata, dict) else None
+        extra_dirs = [
+            Path(extracted_dir_meta)
+            for _ in ([1] if isinstance(extracted_dir_meta, str) and extracted_dir_meta and str(Path(extracted_dir_meta)) not in protected else [])
+        ]
+        bin_targets = [Path(p) for p in record.bin_paths if str(Path(p)) not in protected]
+        ip = Path(record.install_path)
+        ip_targets = [] if str(ip) in protected else [ip]
+        targets = [*ip_targets, *extra_dirs, *bin_targets, *extra_desktops]
         if dry_run:
             return InstallResult(ok=True, dry_run=True, name=record.name, manager=mgr, message=f"[dry-run] Would remove {', '.join(str(t) for t in targets)} and unregister {record.id}.")
-        for bp in record.bin_paths:
-            p = Path(bp)
+        for p in bin_targets:
             if p.is_symlink() or p.is_file():
                 p.unlink(missing_ok=True)
-        ip = Path(record.install_path)
-        if ip.is_dir():
-            shutil.rmtree(ip, ignore_errors=True)
-        elif ip.exists() or ip.is_symlink():
-            ip.unlink(missing_ok=True)
+        for dp in extra_desktops:
+            if dp.is_symlink() or dp.is_file():
+                dp.unlink(missing_ok=True)
+        for ed in extra_dirs:
+            if ed.is_dir():
+                shutil.rmtree(ed, ignore_errors=True)
+        for target_ip in ip_targets:
+            if target_ip.is_dir():
+                shutil.rmtree(target_ip, ignore_errors=True)
+            elif target_ip.exists() or target_ip.is_symlink():
+                target_ip.unlink(missing_ok=True)
         registry.remove_install(record.id)
         return InstallResult(ok=True, name=record.name, manager=mgr, message=f"Removed '{record.name}' and cleaned up tracked files.")
 

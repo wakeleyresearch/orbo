@@ -23,13 +23,14 @@ from .security import (
     VERSION_RE,
     arch_aliases,
     detect_elf_arch,
+    has_libfuse2,
     is_appimage_elf,
     normalize_host_arch,
     safe_name,
     validate_url,
 )
 
-USER_AGENT = "orbo/0.1 (+https://github.com/wakeleyresearch/orbo)"
+USER_AGENT = "orbo/2.0 (+https://github.com/wakeleyresearch/orbo)"
 
 ARCHIVE_SUFFIXES = (
     ".tar.gz",
@@ -717,6 +718,22 @@ def _github_release_routes(
             seen_managers[cand.manager] = cand
 
     routes.extend(seen_managers.values())
+    # On modern Linux systems without libfuse.so.2 (e.g., Ubuntu 24.04+/26.04+),
+    # prefer a portable Linux archive (.tar.gz/.tar.xz) over an AppImage when both
+    # are provided in the same release (no FUSE2 or sudo required).
+    if any(r.manager == "appimage" for r in routes) and not has_libfuse2():
+        has_archive = any(r.manager == "archive" for r in routes)
+        for r in routes:
+            if r.manager == "appimage":
+                r.metadata["needs_fuse2"] = True
+                if has_archive:
+                    r.score = 80
+                    r.reason = "AppImage (libfuse.so.2 not detected; requires extraction or FUSE2)."
+                else:
+                    r.reason = "Self-contained user-space desktop app (libfuse.so.2 not detected; orbo will extract to run without FUSE2 or sudo)."
+            elif r.manager == "archive" and has_archive:
+                r.score = 92
+                r.reason = "Portable Linux archive (preferred over AppImage because libfuse.so.2 is not installed — no FUSE2 or sudo required)."
     # Deduplicate archive checksum lookup hints if a SHA256SUMS asset exists
     checksum_asset = next(
         (
@@ -735,17 +752,151 @@ def _github_release_routes(
     return routes
 
 
+NODEJS_INDEX_URL = "https://nodejs.org/dist/index.json"
+NODEJS_ARCH_MAP = {
+    "x86_64": "x64",
+    "aarch64": "arm64",
+    "arm": "armv7l",
+    "ppc64": "ppc64le",
+    "s390x": "s390x",
+}
+
+
+def _nodejs_release_routes(
+    url: str,
+    path: str,
+    *,
+    host_arch: str,
+    json_fetcher: JsonFetcher,
+    exact_version: bool = False,
+    offline: bool = False,
+) -> tuple[list[RouteCandidate], list[str]]:
+    """Resolve official Node.js release routes from nodejs.org (latest stable unless pinned)."""
+    warnings: list[str] = []
+    node_arch = NODEJS_ARCH_MAP.get(host_arch)
+    m_dist = re.match(r"^/dist/(v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z._-]+)?)(?:/([^/]+))?", path)
+    requested_ver = m_dist.group(1) if m_dist else None
+    requested_file = m_dist.group(2) if m_dist else None
+
+    # Honor explicit pin on a specific versioned tarball URL (or offline direct URL)
+    if (exact_version or offline) and requested_ver and requested_file and any(
+        requested_file.lower().endswith(ext) for ext in ARCHIVE_SUFFIXES
+    ):
+        cand = _classify_asset_route(
+            requested_file,
+            url,
+            host_arch=host_arch,
+            version=requested_ver.lstrip("v"),
+        )
+        if cand:
+            cand.score = 95
+            cand.package_name = "node"
+            cand.checksum_url = f"https://nodejs.org/dist/{requested_ver}/SHASUMS256.txt"
+            cand.metadata["upstream_kind"] = "nodejs"
+            if exact_version:
+                cand.metadata["pinned_version"] = requested_ver.lstrip("v")
+            return [cand], warnings
+        warnings.append(f"Node.js archive '{requested_file}' does not match host architecture ({host_arch}).")
+        return [], warnings
+
+    if offline:
+        warnings.append("Offline mode: skipping nodejs.org release index lookup.")
+        return [], warnings
+
+    if not node_arch:
+        warnings.append(f"No official Node.js Linux binary mapping for host architecture ({host_arch}).")
+        return [], warnings
+
+    try:
+        index = json_fetcher(NODEJS_INDEX_URL)
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        warnings.append(f"Could not query nodejs.org release index: {exc}")
+        if requested_ver and requested_file:
+            cand = _classify_asset_route(requested_file, url, host_arch=host_arch, version=requested_ver.lstrip("v"))
+            if cand:
+                cand.score = 95
+                cand.package_name = "node"
+                cand.checksum_url = f"https://nodejs.org/dist/{requested_ver}/SHASUMS256.txt"
+                cand.metadata["upstream_kind"] = "nodejs"
+                return [cand], warnings
+        return [], warnings
+
+    if not isinstance(index, list):
+        return [], ["Unexpected response format from nodejs.org release index."]
+
+    chosen_entry: dict[str, Any] | None = None
+    target_file_tag = f"linux-{node_arch}"
+    for entry in index:
+        if not isinstance(entry, dict):
+            continue
+        ver = str(entry.get("version") or "")
+        files = entry.get("files") or []
+        if not isinstance(files, list) or target_file_tag not in files:
+            continue
+        if exact_version and requested_ver:
+            if ver == requested_ver:
+                chosen_entry = entry
+                break
+        else:
+            # Latest stable release (skip -alpha / -beta / -rc / nightly prereleases)
+            if re.fullmatch(r"v\d+\.\d+\.\d+", ver):
+                chosen_entry = entry
+                break
+
+    if chosen_entry is None:
+        warnings.append(f"No matching Node.js Linux ({node_arch}) release found on nodejs.org.")
+        return [], warnings
+
+    resolved_ver = str(chosen_entry["version"])
+    ext = ".tar.xz" if shutil.which("xz") or True else ".tar.gz"  # Python stdlib lzma handles .tar.xz natively
+    asset_name = f"node-{resolved_ver}-linux-{node_arch}{ext}"
+    dl_url = f"https://nodejs.org/dist/{resolved_ver}/{asset_name}"
+    checksum_url = f"https://nodejs.org/dist/{resolved_ver}/SHASUMS256.txt"
+    clean_ver = resolved_ver.lstrip("v")
+
+    if requested_ver and not exact_version and requested_ver != resolved_ver:
+        warnings.append(
+            f"Resolved Node.js URL from {requested_ver} to latest stable {resolved_ver} "
+            "(pass --exact-version to pin an older release)."
+        )
+
+    meta: dict[str, Any] = {
+        "asset_name": asset_name,
+        "upstream_kind": "nodejs",
+        "source_url": "https://nodejs.org/dist/latest/",
+        "lts": chosen_entry.get("lts"),
+    }
+    if exact_version and requested_ver:
+        meta["pinned_version"] = clean_ver
+
+    cand = RouteCandidate(
+        manager="archive",
+        kind="download_file",
+        target=dl_url,
+        score=95,
+        label=f"Node.js {resolved_ver} ({asset_name})",
+        reason="Official Node.js release archive with SHA-256 verification.",
+        package_name="node",
+        version=clean_ver,
+        checksum_url=checksum_url,
+        metadata=meta,
+    )
+    return [cand], warnings
+
+
 def analyze_url_routes(
     url: str,
     config: Config,
     *,
     offline: bool = False,
+    exact_version: bool = False,
     json_fetcher: JsonFetcher | None = None,
     text_fetcher: TextFetcher | None = None,
     enabled_override: set[str] | None = None,
 ) -> tuple[list[RouteCandidate], list[str]]:
     """Determine and score candidate installation routes for a URL.
 
+    Resolves to the latest stable version by default unless `exact_version=True`.
     Returns (sorted_enabled_candidates, warnings).
     """
     parsed = validate_url(url, allow_http=config.allow_http_download)
@@ -760,12 +911,72 @@ def analyze_url_routes(
     candidates: list[RouteCandidate] = []
     warnings: list[str] = []
 
+    # 0a. Official Node.js URLs (always resolve latest stable from nodejs.org/dist/index.json unless pinned)
+    if host in {"nodejs.org", "www.nodejs.org"}:
+        node_cands, node_warns = _nodejs_release_routes(
+            url,
+            path,
+            host_arch=host_arch,
+            json_fetcher=jfetch,
+            exact_version=exact_version,
+            offline=offline,
+        )
+        candidates.extend(node_cands)
+        warnings.extend(node_warns)
+
+    # 0b. GitHub versioned release download URL -> resolve latest release unless --exact-version
+    elif host in {"github.com", "www.github.com"} and re.match(
+        r"^/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/]+)$", path
+    ):
+        m_dl = re.match(r"^/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/]+)$", path)
+        assert m_dl is not None
+        owner, repo, tag, dl_fname = m_dl.group(1), m_dl.group(2), urllib.parse.unquote(m_dl.group(3)), urllib.parse.unquote(m_dl.group(4))
+        direct_cand = _classify_asset_route(
+            dl_fname,
+            url,
+            host_arch=host_arch,
+            version=extract_version_from_name(dl_fname) or tag.lstrip("v"),
+            repo=f"github:{owner}/{repo}",
+        )
+        resolved_latest = False
+        if not exact_version and not offline:
+            try:
+                latest_routes = _github_release_routes(owner, repo, None, host_arch=host_arch, json_fetcher=jfetch)
+                if latest_routes:
+                    # Prefer matching asset manager (e.g. .deb -> .deb, .tar.gz -> .tar.gz) when upgrading
+                    if direct_cand:
+                        same_mgr = [r for r in latest_routes if r.manager == direct_cand.manager]
+                        picked_routes = same_mgr or latest_routes
+                    else:
+                        picked_routes = latest_routes
+                    latest_tag = str(picked_routes[0].metadata.get("release_tag") or picked_routes[0].version or "")
+                    if latest_tag and latest_tag.lstrip("v") != tag.lstrip("v"):
+                        warnings.append(
+                            f"Resolved GitHub release download from '{tag}' to latest '{latest_tag}' "
+                            "(pass --exact-version to pin an older release)."
+                        )
+                    candidates.extend(picked_routes)
+                    resolved_latest = True
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+                warnings.append(f"Could not query latest GitHub release for {owner}/{repo} ({exc}); falling back to provided URL.")
+        if not resolved_latest:
+            if direct_cand:
+                direct_cand.score = max(direct_cand.score, 95) if direct_cand.manager != "shell_script" else 40
+                if exact_version:
+                    direct_cand.metadata["pinned_version"] = direct_cand.version or tag.lstrip("v")
+                candidates.append(direct_cand)
+            else:
+                warnings.append(f"URL asset '{dl_fname}' does not appear compatible with host architecture ({host_arch}).")
+
     # 1. Direct downloadable artifact URL
-    filename = urllib.parse.unquote(path.rsplit("/", 1)[-1]) if "/" in path else ""
-    if filename and any(path_lower.endswith(ext) for ext in KNOWN_URL_DOWNLOAD_EXTS):
+    elif (filename := (urllib.parse.unquote(path.rsplit("/", 1)[-1]) if "/" in path else "")) and any(
+        path_lower.endswith(ext) for ext in KNOWN_URL_DOWNLOAD_EXTS
+    ):
         cand = _classify_asset_route(filename, url, host_arch=host_arch, version=extract_version_from_name(filename))
         if cand:
             cand.score = max(cand.score, 95) if cand.manager != "shell_script" else 40
+            if exact_version and cand.version:
+                cand.metadata["pinned_version"] = cand.version
             candidates.append(cand)
         else:
             warnings.append(f"URL asset '{filename}' does not appear compatible with host architecture ({host_arch}).")
@@ -807,63 +1018,79 @@ def analyze_url_routes(
 
     # 4. PyPI project URL -> uv and pipx intentionally tie at 90 when both enabled!
     elif host in {"pypi.org", "www.pypi.org"}:
-        m = re.match(r"^/project/([A-Za-z0-9._-]+)", path)
+        m = re.match(r"^/project/([A-Za-z0-9._-]+)(?:/([^/]+))?", path)
         if m:
             pkg = m.group(1)
+            req_ver = m.group(2) if (m.group(2) and re.match(r"^\d", m.group(2))) else None
+            target_pkg = f"{pkg}=={req_ver}" if (exact_version and req_ver) else pkg
+            pin_meta = {"pinned_version": req_ver} if (exact_version and req_ver) else {}
             candidates.append(
                 RouteCandidate(
                     manager="uv",
                     kind="manager_pkg",
-                    target=pkg,
+                    target=target_pkg,
                     score=90,
-                    label=f"uv tool install {pkg}",
+                    label=f"uv tool install {target_pkg}",
                     reason="Isolated Python CLI install via uv.",
                     package_name=pkg,
+                    version=req_ver if exact_version else None,
+                    metadata=dict(pin_meta),
                 )
             )
             candidates.append(
                 RouteCandidate(
                     manager="pipx",
                     kind="manager_pkg",
-                    target=pkg,
+                    target=target_pkg,
                     score=90,
-                    label=f"pipx install {pkg}",
+                    label=f"pipx install {target_pkg}",
                     reason="Isolated Python CLI install via pipx.",
                     package_name=pkg,
+                    version=req_ver if exact_version else None,
+                    metadata=dict(pin_meta),
                 )
             )
 
     # 5. npm package URL
     elif host in {"npmjs.com", "www.npmjs.com"}:
-        m = re.match(r"^/package/((?:@[^/]+/)?[^/]+)", path)
+        m = re.match(r"^/package/((?:@[^/]+/)?[^/]+)(?:/v/([^/]+))?", path)
         if m:
             pkg = m.group(1)
+            req_ver = m.group(2)
+            target_pkg = f"{pkg}@{req_ver}" if (exact_version and req_ver) else pkg
+            pin_meta = {"pinned_version": req_ver} if (exact_version and req_ver) else {}
             candidates.append(
                 RouteCandidate(
                     manager="npm",
                     kind="manager_pkg",
-                    target=pkg,
+                    target=target_pkg,
                     score=95,
-                    label=f"npm install -g {pkg}",
+                    label=f"npm install -g {target_pkg}",
                     reason="User-scoped global npm package install.",
                     package_name=pkg,
+                    version=req_ver if exact_version else None,
+                    metadata=pin_meta,
                 )
             )
 
     # 6. crates.io URL
     elif host in {"crates.io", "www.crates.io"}:
-        m = re.match(r"^/crates/([A-Za-z0-9_-]+)", path)
+        m = re.match(r"^/crates/([A-Za-z0-9_-]+)(?:/([^/]+))?", path)
         if m:
             crate = m.group(1)
+            req_ver = m.group(2) if (m.group(2) and re.match(r"^\d", m.group(2))) else None
+            pin_meta = {"pinned_version": req_ver} if (exact_version and req_ver) else {}
             candidates.append(
                 RouteCandidate(
                     manager="cargo",
                     kind="manager_pkg",
                     target=crate,
                     score=95,
-                    label=f"cargo install {crate}",
+                    label=f"cargo install {crate}" + (f" --version {req_ver}" if (exact_version and req_ver) else ""),
                     reason="Direct crates.io Rust package URL.",
                     package_name=crate,
+                    version=req_ver if exact_version else None,
+                    metadata=pin_meta,
                 )
             )
 
@@ -892,14 +1119,24 @@ def analyze_url_routes(
             match = m_tag or m_repo
             assert match is not None
             owner, repo = match.group(1), match.group(2)
-            tag = m_tag.group(3) if m_tag else None
+            req_tag = urllib.parse.unquote(m_tag.group(3)) if m_tag else None
+            effective_tag = req_tag if exact_version else None
             if offline:
                 warnings.append(f"Offline mode: skipping GitHub release API lookup for {owner}/{repo}.")
             else:
                 try:
-                    candidates.extend(
-                        _github_release_routes(owner, repo, tag, host_arch=host_arch, json_fetcher=jfetch)
-                    )
+                    gh_routes = _github_release_routes(owner, repo, effective_tag, host_arch=host_arch, json_fetcher=jfetch)
+                    if req_tag and not exact_version and gh_routes:
+                        latest_tag = str(gh_routes[0].metadata.get("release_tag") or gh_routes[0].version or "")
+                        if latest_tag and latest_tag.lstrip("v") != req_tag.lstrip("v"):
+                            warnings.append(
+                                f"Resolved GitHub release tag '{req_tag}' to latest '{latest_tag}' "
+                                "(pass --exact-version to pin an older release)."
+                            )
+                    elif req_tag and exact_version:
+                        for r in gh_routes:
+                            r.metadata["pinned_version"] = r.version or req_tag.lstrip("v")
+                    candidates.extend(gh_routes)
                 except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
                     warnings.append(f"Could not query GitHub releases for {owner}/{repo}: {exc}")
 

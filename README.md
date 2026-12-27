@@ -1,21 +1,39 @@
-# orbo
+# orbo (v2.0.0)
 
-Universal CLI installer, package finder, group/individual updater, integrity verifier, optional container builder, and Gemini-powered software advisor.
+Universal Linux CLI installer, package finder, group/individual & self updater, integrity verifier, optional container builder, and Gemini-powered software advisor & hook engine.
 
-Zero required runtime dependencies — built entirely on the Python 3.11+ standard library with interactive terminal UI menus (`orbo config`, `orbo managers`, `orbo auth`, `orbo containers`, `orbo get`, `orbo ask`).
+Zero required runtime dependencies — built entirely on the Python 3.11+ standard library with interactive terminal UI menus (`orbo config`, `orbo self-install`, `orbo hooks`, `orbo managers`, `orbo auth`, `orbo containers`, `orbo get`, `orbo ask`).
 
-> **No secrets or personal settings are bundled.** All configuration starts from clean defaults (see [`config.example.json`](config.example.json)), and API keys / OAuth tokens are stored locally at runtime with `chmod 0600` under `$XDG_CONFIG_HOME/orbo/`.
+> **Public & clean by default — no secrets or install history are bundled.** All configuration starts from clean defaults (see [`config.example.json`](config.example.json)). API keys, OAuth tokens, and package history are stored strictly locally at runtime under `$XDG_CONFIG_HOME/orbo/` (`chmod 0600`) and `$XDG_STATE_HOME/orbo/orbo.db`.
+
+## What's New in Orbo v2.0.0
+
+- **`orbo self-install` (and inside `orbo config`):** Interactive checklist to install all offered package managers and verified installers (`apt`/`dnf`/`pacman`/`zypper`, `flatpak` + Flathub remote, verified HTTPS+SHA-256 `uv`, `pixi`, `kubectl`, latest Node.js, consent-gated `brew`/`nix`, and optional containers) while ensuring `orbo` itself is installed and on `PATH`.
+- **Automatic `PATH` & shell config wiring for all installs:** Whenever an installer doesn't add its binary directory or shell hook itself (`~/.local/bin`, `~/.cargo/bin`, `~/.pixi/bin`, custom `npm_prefix/bin`, Flatpak/Snap bin paths, Homebrew `shellenv`, Nix profile, `.sh` installer bin dirs, `/opt/*/bin` from `.deb`), `orbo` idempotently wires it into your shell profile (POSIX & fish) with timestamped backups.
+- **Latest-by-default & runtime auto-updates:** Resolves URLs and package specs (`nodejs.org`, GitHub Releases, `npm @latest`, `uv --upgrade`, `pipx --force`) to the latest stable version by default and automatically updates outdated `orbo`-managed runtimes (e.g., Node.js for `npm` packages requiring newer engines) unless you explicitly pin a version with `--exact-version` / `--pin`.
+- **No-FUSE2 desktop app support & KDE/GNOME `.desktop` launchers:** Accurately checks for `libfuse.so.2` (not just `fusermount`). On modern distros without `libfuse2` (e.g., Ubuntu 24.04+/26.04+), `orbo` prefers portable Linux tarballs (`.tar.gz`/`.tar.xz`) over AppImages when a release ships both, extracts Type 2 AppImages via `--appimage-extract` when needed (no FUSE2 or sudo required), filters internal Electron/Chromium helper binaries out of `~/.local/bin`, and automatically installs & tracks FreeDesktop `.desktop` launchers in `~/.local/share/applications/` for KDE Plasma / GNOME menus.
+- **Interactive Hooks Menu + Custom Gemini-Authored Hooks (`orbo hooks`):** All hooks are **disabled by default** and configurable via `orbo hooks` or `orbo config` → **Hooks**:
+  - Built-in Gemini Lite & system-inventory hooks for `orbo get`, untrusted install guards, pre-update method/trustworthiness audits & broken-updater repair, and system-wide `orbo list` inventory/audit/repair.
+  - **Add custom hook with Gemini:** Describe any custom hook you want to an authenticated Gemini model (via the interactive menu or `orbo hooks create "..."`), review/revise the generated `gemini_prompt` or `shell_command` hook, and toggle or delete it anytime.
+- **Self-update (`orbo update self`):** Updates `orbo` itself directly from [`wakeleyresearch/orbo`](https://github.com/wakeleyresearch/orbo) (supports local git checkouts, `uv tool`, `pipx`, and `pip --user`).
+
+## Open Source & Customization
+
+`orbo` is MIT-licensed open-source software — **feel free to fork, modify, and adapt it however you want**, including adding support for your own preferred LLM providers, local models, or custom AI agents.
+
+For the official `wakeleyresearch/orbo` repository, **Gemini remains the single default AI provider** to keep the core tool lean, dependency-free, and straightforward to maintain.
 
 ## Features
 
-- **Drop-in install (`orbo <path|url>`):** Detects local filetypes by both extension and magic bytes (AppImage, `.deb`, `.rpm`, Flatpak bundles, `.snap`, `.tar.*`/`.tgz`/`.zip`/`.7z`, ELF executables, shebang scripts, Python `.whl`/`.pyz`/`pyproject.toml`, Node `.tgz`/`package.json`, and consent-gated `.sh` scripts). Resolves URLs across direct downloads, GitHub Releases (arch-filtered + SHA-256 digests), Flathub, Snapcraft, PyPI, npm, crates.io, Homebrew formulae, and HTML download links.
+- **Drop-in install (`orbo <path|url>`):** Detects local filetypes by both extension and magic bytes (AppImage, `.deb`, `.rpm`, Flatpak bundles, `.snap`, `.tar.*`/`.tgz`/`.zip`/`.7z`, ELF executables, shebang scripts, Python `.whl`/`.pyz`/`pyproject.toml`, Node `.tgz`/`package.json`, and consent-gated `.sh` scripts). Resolves URLs across direct downloads, GitHub Releases (arch-filtered + SHA-256 digests), `nodejs.org`, Flathub, Snapcraft, PyPI, npm, crates.io, Homebrew formulae, and HTML download links.
+- **Desktop GUI app integration:** Extracts portable Linux GUI tarballs (Electron, Qt, GTK) and AppImages cleanly into user space without FUSE2 or sudo, symlinks user-facing CLI commands into `~/.local/bin` (excluding internal helpers like `chrome-sandbox` / `chrome_crashpad_handler`), and creates tracked FreeDesktop `.desktop` launchers in `~/.local/share/applications/` for KDE Plasma, GNOME, and other XDG desktops.
 - **Equal-route tie handling:** Prompts interactively when enabled routes score equally (e.g., `.deb` vs `.AppImage`, `uv` vs `pipx`), or auto-resolves/fails cleanly via `--no-prompt`, `--prefer`, `--on-tie fail`, or `orbo config prompt off`.
 - **Package search & confirmed install (`orbo get <pkg>`):** Searches enabled local managers (`flatpak`, `snap`, `apt`, `brew`) and public registries (GitHub Releases, PyPI, npm, crates.io) in parallel, penalizes non-app/type-definition/theme packages, caches GitHub API responses briefly, supports `GITHUB_TOKEN`/`GH_TOKEN`, and always confirms before installing.
-- **Group & individual updates (`orbo update [query]`):** Tracks every install in SQLite (`~/.local/state/orbo/orbo.db`). Updates all tracked installs by default or best-effort matches a single program by name, alias, binary basename, or fuzzy similarity.
+- **Group, individual & self updates (`orbo update [query|self]`):** Tracks every install in SQLite (`~/.local/state/orbo/orbo.db`). Updates all tracked installs by default, best-effort matches a single program by name/alias/binary/fuzzy similarity, or updates `orbo` itself with `orbo update self`.
 - **Integrity verification (`orbo verify [query]`):** Standalone security check (aliases: `check`, `integrity`, `audit`) verifying file existence, sizes, SHA-256 digests, unsafe permissions (setuid/setgid/world-writable), symlink targets, native package manager state (`dpkg -V`, `snap list`, `flatpak info`, `uv tool list`, `npm ls`, `pixi global list`), and container image IDs. Runs automatically before `orbo update` and blocks tampered/missing installs unless `--skip-verify` is explicitly passed.
 - **Gemini advisor (`orbo ask <request>`):** Defaults to `gemini-3.5-flash-lite` with automatic transient failover (`gemini-flash-lite-latest`, `gemini-3.8-flash`). Supports API key auth (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, or `orbo auth set-key`) and login auth (Google OAuth2 PKCE browser flow via `orbo auth login` or `gcloud` ADC). Distinguishes real public install routes from enterprise/login-gated portals requiring manual download.
 - **Optional container support (opt-in):** Off by default (`offer_containers: false`). Enable via `orbo config` → **Containers** or `orbo containers` to build `Containerfile`/`Dockerfile`/Compose stacks with **Podman** or **Docker** and apply Kustomize/Helm/Kubernetes manifests with **kubectl**/`helm` (showing active kube context and requiring confirmation).
-- **Safe defaults & path hygiene:** Adds `~/.local/bin` to `PATH` idempotently with backups, prevents Zip-Slip / Tar-Slip / symlink escapes / setuid preservation during extraction, enforces HTTPS by default, refuses to execute unconsented `.sh` scripts, and never stores secrets in the repo or logs.
+- **Safe defaults:** Prevents Zip-Slip / Tar-Slip / symlink escapes / setuid preservation, enforces HTTPS by default, refuses unconsented `.sh` scripts, and never stores secrets in the repo or logs.
 
 ## Installation
 
@@ -42,8 +60,8 @@ uv tool install --editable . --force
 If downloading a release wheel:
 
 ```bash
-uv tool install ./orbo-0.1.0-py3-none-any.whl
-# or: pipx install ./orbo-0.1.0-py3-none-any.whl
+uv tool install ./orbo-2.0.0-py3-none-any.whl
+# or: pipx install ./orbo-2.0.0-py3-none-any.whl
 ```
 
 Verify your setup:
@@ -58,6 +76,7 @@ orbo doctor
 
 ```bash
 orbo get obsidian
+orbo get marktext
 orbo get obsidian --prefer flatpak
 orbo get ripgrep --dry-run
 orbo get vlc --yes        # required in non-interactive runs
@@ -71,6 +90,7 @@ orbo ~/Downloads/tool_1.0.0_amd64.deb
 orbo ~/Downloads/cli-linux-x86_64.tar.gz
 orbo ~/Downloads/helper.whl
 orbo https://github.com/BurntSushi/ripgrep
+orbo https://github.com/marktext/marktext
 orbo https://flathub.org/apps/md.obsidian.Obsidian
 orbo https://pypi.org/project/ruff/
 orbo https://www.npmjs.com/package/prettier
@@ -85,28 +105,41 @@ Useful flags (accepted before or after the target):
 - `--allow-scripts` — explicitly permit `.sh` installer execution
 - `--allow-http` — allow plain `http://` downloads for this run
 - `--no-sudo` — never invoke `sudo`; print the manual command instead
+- `--exact-version` / `--pin` — pin the exact version in a URL/package instead of resolving latest
+- `--no-auto-update` — skip automatic updates of outdated `orbo`-managed runtimes for this run
+- `--no-hooks` — skip configured built-in & custom hooks for this run
+- `--allow-untrusted` — proceed even if `warn_untrusted` flags an install
 - `--json` — machine-readable output
 
-### Interactive configuration & managers
+### Interactive configuration, self-install & managers
 
 ```bash
-orbo config                      # full interactive configuration wizard
-orbo config prompt off|on        # toggle equal-route prompting
-orbo config set <key> <value>    # set individual options
-orbo config reset                # reset to defaults
+orbo self-install                       # interactive checklist to install all offered installers + ensure orbo is on PATH
+orbo self-install --dry-run             # preview planned installers and PATH/launcher actions
+orbo self-install --include-containers  # pre-select optional podman/docker/kubectl too
+orbo self-install --no-sudo --yes       # non-interactive user-scope/binary installers only
+orbo self-install --yes --allow-scripts # non-interactive including consent-gated official scripts (brew/nix)
 
-orbo managers                    # interactive checkbox manager selector
-orbo managers list --versions    # inspect installed & baseline managers
+orbo config                             # full interactive configuration wizard (includes Self-install & Hooks)
+orbo config prompt off|on               # toggle equal-route prompting
+orbo config set <key> <value>           # set individual options
+orbo config reset                       # reset to defaults
+
+orbo managers                           # interactive checkbox manager selector
+orbo managers list --versions           # inspect installed & baseline managers
 orbo managers enable|disable <name>
-orbo managers install <name>     # e.g., pipx, cargo, rpm, docker, kubernetes
+orbo managers install <name>            # e.g., flatpak (+ Flathub), uv, pixi, pipx, cargo, rpm, nix, brew, docker, kubernetes
 ```
 
-### Update & verify integrity
+### Update, self-update & verify integrity
 
 ```bash
 orbo update                      # verify and update all tracked installs
 orbo update ripgrep              # best-effort match for one install
+orbo update self                 # update orbo itself from wakeleyresearch/orbo
+orbo update self --dry-run       # check for a newer orbo release without changing files
 orbo update --dry-run
+orbo update --force              # unpin explicitly version-pinned installs (or force self-update)
 orbo update --skip-verify        # bypass integrity gate (prints warning)
 
 orbo verify                      # verify all tracked installs
@@ -144,6 +177,36 @@ orbo ask --model gemini-4-hydrogen "lightweight PDF editor with Flatpak or AppIm
 orbo ask --json "modern replacement for grep"
 ```
 
+### Optional Hooks & Custom Gemini-Authored Hooks (off by default)
+
+All built-in and custom hooks are **disabled by default** and managed via `orbo config` → **Hooks** or standalone `orbo hooks`:
+
+```bash
+orbo hooks                                  # interactive hooks menu (built-in checkboxes, custom Gemini hook builder, presets, model)
+orbo hooks status                           # inspect built-in hooks, custom hooks & Gemini auth readiness
+orbo hooks enable get_auto_select           # lite Gemini official/latest/most-secure source selector for `orbo get`
+orbo hooks enable warn_untrusted            # lite Gemini warning/confirmation guard on questionable/untrusted installs
+orbo hooks enable update_audit              # pre-update audit: method rating, 1-5 trust score, broken-updater repair
+orbo hooks enable list_system_packages      # gather all installed packages across apt/snap/flatpak/uv/pipx/npm/cargo/brew/pixi/nix/bins
+orbo hooks enable list_trust_audit          # lite Gemini 1-5 trustworthiness & method audit on `orbo list`
+orbo hooks enable list_repair_hooks         # lite Gemini + local repair of broken updaters, symlinks & PATH hooks
+orbo hooks model gemini-flash-lite-latest   # choose the lite Gemini model used by hooks
+
+# Create & manage custom hooks by describing what you want to authenticated Gemini:
+orbo hooks create "Warn me before installing closed-source or proprietary apps" --enable
+orbo hooks create "Log every completed install to ~/orbo-installs.log" --dry-run
+orbo hooks enable <custom-hook-id>
+orbo hooks disable <custom-hook-id>
+orbo hooks remove <custom-hook-id>
+
+# One-off overrides (without changing saved config):
+orbo list --system --audit --repair --dry-run
+orbo update --no-hooks
+orbo get obsidian --no-hooks
+```
+
+Custom hooks support lifecycle events `pre_get`, `post_get`, `pre_install`, `post_install`, `pre_update`, `post_update`, and `post_list`, in either `gemini_prompt` (AI policy check) or `shell_command` (local command receiving JSON on stdin + `ORBO_HOOK_*` environment variables) mode with `warn`, `confirm`, or `block` policies.
+
 ### Optional container support (Podman, Docker, Kubernetes)
 
 Disabled by default (`offer_containers: false`). Configure via the existing interactive wizard (`orbo config` → **Containers**) or standalone:
@@ -166,9 +229,13 @@ See [`config.example.json`](config.example.json). Key defaults:
 | `prompt_on_tie` | `true` | Prompt when multiple URL routes score equally |
 | `on_tie` | `"prompt"` | Tie policy: `prompt`, `first`, or `fail` |
 | `verify_before_update` | `true` | Run integrity verification before `orbo update` |
-| `auto_add_path` | `true` | Idempotently add bin dir to shell rc with backup |
+| `auto_add_path` | `true` | Automatically add missing install bin dirs / shell hooks to shell rc with backup |
+| `auto_update` | `true` | Resolve URLs to latest stable releases and auto-update outdated `orbo`-managed runtimes unless pinned |
 | `prefer_user_scope` | `true` | Prefer user-scope installs (e.g., Flatpak `--user`) |
 | `default_model` | `"gemini-3.5-flash-lite"` | Default Gemini model for `orbo ask` |
+| `hooks_model` | `"gemini-3.5-flash-lite"` | Lite Gemini model used by optional AI hooks |
+| `hooks` | all `false` | Optional built-in hook toggles (`get_auto_select`, `warn_untrusted`, `update_audit`, `list_system_packages`, `list_trust_audit`, `list_repair_hooks`) |
+| `custom_hooks` | `[]` | User-defined hooks (created via Gemini in `orbo hooks` or `orbo hooks create`) |
 | `auth_mode` | `"auto"` | `auto`, `api_key`, `oauth`, or `gcloud` |
 | `allow_http_download` | `false` | Require HTTPS unless opted in |
 | `max_download_mb` | `2048` | Streaming download cap |
@@ -176,10 +243,11 @@ See [`config.example.json`](config.example.json). Key defaults:
 | `preferred_container_runtime` | `"auto"` | `auto`, `podman`, `docker`, or `kubernetes` |
 | `enabled_managers` | `{}` | Auto-uses detected baseline managers for host OS |
 
-State and config locations (overrideable with `ORBO_CONFIG_DIR`, `ORBO_DATA_DIR`, `ORBO_STATE_DIR`, `ORBO_CACHE_DIR`, `ORBO_BIN_DIR`, `ORBO_APPS_DIR`):
+State and config locations (overrideable with `ORBO_CONFIG_DIR`, `ORBO_DATA_DIR`, `ORBO_STATE_DIR`, `ORBO_CACHE_DIR`, `ORBO_BIN_DIR`, `ORBO_APPS_DIR`, `ORBO_APPLICATIONS_DIR`):
 
 - Config & auth: `~/.config/orbo/` (`config.json`, `credentials.json`, `oauth_token.json` — mode `0600`)
 - Managed apps/venvs: `~/.local/share/orbo/` and `~/Applications/`
+- Desktop launchers (KDE/GNOME/XDG): `~/.local/share/applications/`
 - Registry database: `~/.local/state/orbo/orbo.db`
 - Download/search cache: `~/.cache/orbo/`
 
@@ -197,6 +265,6 @@ uv build
 
 ## Notes
 
-- On Ubuntu 24.04+/26.04+, Flatpak uses `fuse3` (pre-installed on most desktops), while Type 2 AppImages require `libfuse2t64` (`sudo apt-get install -y libfuse2t64`).
+- On Ubuntu 24.04+/26.04+ (where `fuse3` is installed without `libfuse.so.2`), `orbo` automatically prefers portable Linux tarballs over AppImages when available, or extracts Type 2 AppImages via `--appimage-extract` with zero FUSE2 or sudo requirements. If you still want kernel FUSE2 mounting for third-party AppImages, install `sudo apt-get install -y libfuse2t64`.
 - To raise GitHub API rate limits during `orbo get` searches, export `GITHUB_TOKEN` or `GH_TOKEN`.
 - Licensed under the [MIT License](LICENSE).

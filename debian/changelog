@@ -1,0 +1,13 @@
+orbo (2.2.0-1) noble; urgency=medium
+
+  * Add `orbo setup` hardware/inventory-aware Gemini setup planner with 4-page picker.
+  * Add native `.deb`, APT repository, `.pyz` zipapp, wheel, zero-clone `install.sh`, and `.deb`/APT/zipapp/pip `orbo update self`.
+  * Scaffold `roob/` small-parameter local Ollama + Gemini advisor pipeline.
+
+ -- Wakeley Research <maintainers@wakeleyresearch.org>  Sun, 27 Dec 2026 03:35:00 -0500
+
+orbo (2.1.1-1) noble; urgency=medium
+
+  * Initial Debian/Ubuntu source packaging for Launchpad PPA and APT distribution.
+
+ -- Wakeley Research <maintainers@wakeleyresearch.org>  Sun, 27 Dec 2026 03:25:00 -0500

@@ -1,0 +1,196 @@
+name: "Release & Distribution"
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (defaults to git ref name)"
+        required: false
+        default: ""
+      publish_pypi:
+        description: "Publish wheel & sdist to PyPI via Trusted Publishing"
+        required: false
+        type: boolean
+        default: false
+      deploy_apt_pages:
+        description: "Deploy signed/static APT repository to GitHub Pages"
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build .deb, .pyz, .whl, sdist & verify tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build backend
+        run: python3 -m pip install --no-cache-dir build setuptools
+
+      - name: Run unit test suite
+        run: python3 -W default -m unittest discover -s tests
+
+      - name: Build distribution artifacts
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG_VAL="${INPUT_TAG:-$REF_NAME}"
+          if [ -n "$TAG_VAL" ] && echo "$TAG_VAL" | grep -Eq '^v?[0-9]+\.[0-9]+'; then
+            python3 packaging/build_release.py --out-dir dist --require-wheel --version "${TAG_VAL#v}"
+          else
+            python3 packaging/build_release.py --out-dir dist --require-wheel
+          fi
+
+      - name: Smoke-test built .deb and .pyz
+        run: |
+          dpkg-deb -I dist/orbo_*_all.deb
+          dpkg-deb -c dist/orbo_*_all.deb | head -n 30
+          python3 dist/orbo-*.pyz --version
+          python3 dist/orbo-*.pyz completions bash >/dev/null
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: orbo-dist
+          path: dist/
+          retention-days: 7
+
+  github-release:
+    name: Attach assets to GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: orbo-dist
+          path: dist/
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          TAG_NAME="${INPUT_TAG:-$REF_NAME}"
+          if gh release view "$TAG_NAME" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/* --clobber -R "$REPO"
+          else
+            gh release create "$TAG_NAME" dist/* --title "Orbo ${TAG_NAME}" --generate-notes -R "$REPO"
+          fi
+
+  apt-pages:
+    name: Build & publish APT repo to GitHub Pages
+    needs: [build, github-release]
+    if: always() && needs.build.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.deploy_apt_pages == true))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download current .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: orbo-dist
+          path: dist/
+
+      - name: Gather previous .deb release assets (best-effort)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p pool-debs
+          cp dist/*.deb pool-debs/
+          for tag in $(gh release list -R "$REPO" --limit 5 --json tagName -q '.[].tagName' 2>/dev/null || true); do
+            gh release download "$tag" -R "$REPO" -p '*.deb' -D pool-debs --skip-existing 2>/dev/null || true
+          done
+
+      - name: Build static APT repository (optionally GPG-signed)
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          REPO: ${{ github.repository }}
+        run: |
+          REPO_OWNER="${REPO%%/*}"
+          REPO_NAME="${REPO#*/}"
+          APT_BASE_URL="https://${REPO_OWNER}.github.io/${REPO_NAME}/apt"
+          mkdir -p site/apt
+          if [ -n "${APT_GPG_PRIVATE_KEY:-}" ]; then
+            GNUPGHOME="$(mktemp -d)"
+            export GNUPGHOME
+            chmod 700 "$GNUPGHOME"
+            printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+            KEY_ID="$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ {print $10; exit}')"
+            python3 packaging/build_apt_repo.py --apt-dir site/apt --base-url "$APT_BASE_URL" --gpg-key "$KEY_ID" pool-debs/*.deb
+          else
+            python3 packaging/build_apt_repo.py --apt-dir site/apt --base-url "$APT_BASE_URL" pool-debs/*.deb
+          fi
+          cp site/apt/index.html site/index.html
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/
+
+      - name: Deploy APT repo to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+  pypi-publish:
+    name: Publish wheel & sdist to PyPI
+    needs: build
+    if: (startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true)
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    environment:
+      name: pypi
+      url: https://pypi.org/p/orbo
+    steps:
+      - name: Download Python distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: orbo-dist
+          path: dist/
+
+      - name: Remove non-PyPI files before upload
+        run: rm -f dist/*.deb dist/*.pyz dist/SHA256SUMS
+
+      - name: Publish to PyPI via Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@release/v1

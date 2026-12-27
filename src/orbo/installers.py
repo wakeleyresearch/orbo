@@ -1996,6 +1996,164 @@ def _install_via_manager_pkg(
     )
 
 
+def _install_python_lib_route(
+    route: RouteCandidate,
+    paths: AppPaths,
+    config: Config,
+    registry: Registry,
+    *,
+    name_override: str | None,
+    source_url: str,
+    dry_run: bool,
+    exact_version: bool = False,
+) -> InstallResult:
+    """Install a Python library or hardware-matched wheel (e.g. PyTorch) into an isolated venv."""
+    pkg = route.package_name or route.target
+    target_spec = route.target or pkg
+    if exact_version and route.version and not _py_has_explicit_version(target_spec):
+        target_spec = f"{pkg}=={route.version}"
+    app_name = safe_name(name_override or pkg)
+    venv_dir = paths.venvs_dir / app_name
+
+    raw_index = route.metadata.get("index_url") if isinstance(route.metadata, dict) else None
+    index_url: str | None = None
+    if isinstance(raw_index, str) and raw_index.strip():
+        try:
+            validate_url(raw_index.strip(), allow_http=config.allow_http_download, allow_file=False)
+            index_url = raw_index.strip()
+        except SecurityError as exc:
+            return InstallResult(
+                ok=False,
+                name=app_name,
+                manager="wheel",
+                chosen_route=route,
+                reason=f"Unsafe Python wheel index URL: {exc}",
+                suggestion="Use an https:// package index URL.",
+            )
+
+    enabled = enabled_manager_names(config)
+    uv_bin = shutil.which("uv") if "uv" in enabled else None
+    index_args = ["--index-url", index_url] if index_url else []
+
+    if dry_run:
+        via = f"uv pip install ({venv_dir})" if uv_bin else f"venv pip install ({venv_dir})"
+        idx_note = f" from {index_url}" if index_url else ""
+        return InstallResult(
+            ok=True,
+            dry_run=True,
+            name=app_name,
+            version=route.version,
+            manager="wheel",
+            chosen_route=route,
+            install_path=str(venv_dir),
+            message=f"Would install Python wheel/package '{target_spec}'{idx_note} into isolated venv via {via}.",
+            instructions=_maybe_ensure_path(paths, config, dry_run=True, manager="wheel"),
+        )
+
+    _backup_existing_if_present(registry, paths, name=app_name, manager="wheel", package_name=pkg)
+    venv_dir.parent.mkdir(parents=True, exist_ok=True)
+    bin_dir_v = venv_dir / "bin"
+    before = set(bin_dir_v.iterdir()) if bin_dir_v.is_dir() else set()
+
+    if uv_bin:
+        proc_v = _run_cmd([uv_bin, "venv", "--allow-existing", str(venv_dir)])
+        if proc_v.returncode != 0:
+            return InstallResult(
+                ok=False,
+                name=app_name,
+                manager="wheel",
+                chosen_route=route,
+                reason=_last_error_line(proc_v),
+                suggestion="Verify Python 3.11+ / uv setup.",
+            )
+        py_bin = bin_dir_v / "python"
+        cmd = [uv_bin, "pip", "install", "--python", str(py_bin), *index_args, target_spec]
+    else:
+        proc_v = _run_cmd(["python3", "-m", "venv", str(venv_dir)])
+        if proc_v.returncode != 0:
+            return InstallResult(
+                ok=False,
+                name=app_name,
+                manager="wheel",
+                chosen_route=route,
+                reason=_last_error_line(proc_v),
+                suggestion="Install `uv` or `python3-venv`.",
+            )
+        pip_bin = bin_dir_v / "pip"
+        if not pip_bin.exists():
+            return InstallResult(
+                ok=False,
+                name=app_name,
+                manager="wheel",
+                chosen_route=route,
+                reason="Created venv does not include pip.",
+                suggestion="Install `uv` (recommended) or `python3-pip`.",
+            )
+        cmd = [str(pip_bin), "install", "--upgrade", *index_args, target_spec]
+
+    proc_i = _run_cmd(cmd, timeout=900)
+    if proc_i.returncode != 0:
+        return InstallResult(
+            ok=False,
+            name=app_name,
+            manager="wheel",
+            chosen_route=route,
+            reason=_last_error_line(proc_i),
+            suggestion=f"Try running manually: {' '.join(cmd)}",
+        )
+
+    after = set(bin_dir_v.iterdir()) if bin_dir_v.is_dir() else set()
+    new_bins = sorted(p for p in (after - before) if p.is_file() and (p.stat().st_mode & 0o111) and not p.name.startswith("python"))
+    bin_paths: list[str] = []
+    tracked: list[TrackedFile] = []
+    paths.bin_dir.mkdir(parents=True, exist_ok=True)
+    for nb in new_bins:
+        link = paths.bin_dir / nb.name
+        _create_symlink(nb, link)
+        bin_paths.append(str(link))
+        tracked.append(_snapshot_file(nb, "venv_bin"))
+        tracked.append(_snapshot_file(link, "symlink"))
+
+    meta: dict[str, Any] = {"venv_python": str(bin_dir_v / "python")}
+    if index_url:
+        meta["index_url"] = index_url
+    if exact_version and route.version:
+        meta["pinned_version"] = route.version
+
+    rec = _upsert_record(
+        registry,
+        name=app_name,
+        version=route.version,
+        manager="wheel",
+        install_kind="wheel",
+        source=source_url,
+        source_url=source_url,
+        package_name=pkg,
+        install_path=str(venv_dir),
+        bin_paths=bin_paths,
+        aliases=[app_name, pkg, *(Path(p).name for p in bin_paths)],
+        source_sha256=None,
+        files=tracked,
+        metadata=meta,
+    )
+    instructions = [
+        *_maybe_ensure_path(paths, config, dry_run=False, manager="wheel"),
+        f"Activate or invoke via `{bin_dir_v / 'python'}` (e.g. `{bin_dir_v / 'python'} -c \"import {pkg.replace('-', '_')}; print('ok')\"`).",
+    ]
+    return InstallResult(
+        ok=True,
+        name=app_name,
+        version=route.version,
+        manager="wheel",
+        install_id=rec.id,
+        chosen_route=route,
+        install_path=str(venv_dir),
+        bin_paths=bin_paths,
+        message=f"Installed Python wheel '{pkg}' into isolated venv {venv_dir}.",
+        instructions=instructions,
+    )
+
+
 def install_route(
     chosen: RouteCandidate,
     paths: AppPaths,
@@ -2020,6 +2178,22 @@ def install_route(
     effective_source = canonical_source or source_url or chosen.target
     all_candidates = candidates if candidates is not None else [chosen]
     all_warnings = list(warnings or [])
+
+    if chosen.kind == "python_lib":
+        res = _install_python_lib_route(
+            chosen,
+            paths,
+            config,
+            registry,
+            name_override=name_override,
+            source_url=effective_source,
+            dry_run=dry_run,
+            exact_version=exact_version,
+        )
+        res.candidates = all_candidates
+        res.warnings = [*all_warnings, *res.warnings]
+        res.tie_auto_resolved = tie_auto_resolved
+        return res
 
     if chosen.kind == "manager_pkg":
         res = _install_via_manager_pkg(

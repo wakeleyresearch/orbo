@@ -45,11 +45,16 @@ from .hooks import (
 )
 from .installers import install_route, install_target
 from .interactive import (
+    SetupPickerOutcome,
+    choose_setup_none_followup_interactive,
+    choose_setup_profile_interactive,
     extract_install_target_from_rec,
     pick_ask_recommendations,
     pick_installs,
     pick_package_match,
     pick_repairs,
+    pick_setup_suggestions,
+    prompt_refine_setup_argument,
 )
 from .integrity import verify_all
 from .output import (
@@ -59,6 +64,7 @@ from .output import (
     format_package_audit,
     format_package_matches,
     format_repair_outcomes,
+    format_setup_plan,
     format_trust_check,
     format_update_results,
     format_verification_report,
@@ -73,6 +79,7 @@ from .progress import InstallSession, clear_active_inline
 from .registry import Registry
 from .catalog import is_known_multiword_package
 from .search import search_packages
+from .setup import SETUP_PRESETS, generate_setup_plan, resolve_setup_candidates
 from .tui import is_interactive, prompt_confirm_choice
 from .updater import resolve_update_target, self_update_orbo, update_installs
 
@@ -104,6 +111,7 @@ SUBCOMMANDS = {
     "ensure-path",
     "doctor",
     "debug",
+    "setup",
     "history",
     "rollback",
     "export",
@@ -479,15 +487,39 @@ def _run_get_selection_and_install(
     paths: AppPaths,
     config: Config,
     registry: Registry,
+    *,
+    presearched: list[tuple[str, list[Any], list[str]]] | None = None,
+    action_name: str = "get",
+    extra_json: dict[str, Any] | None = None,
 ) -> int:
     """Unified single- and multi-package `orbo get` search, selection, hooks, and install flow."""
     multi = len(queries) > 1
     total_q = len(queries)
-    if multi and args.name:
+    name_override = getattr(args, "name", None)
+    if multi and name_override:
         sys.stderr.write("[orbo] Warning: --name is ignored when installing multiple packages.\n")
         sys.stderr.flush()
 
-    if multi:
+    if presearched is not None:
+        ordered_searches = presearched
+        if not multi and ordered_searches and not ordered_searches[0][1]:
+            q, _m, w = ordered_searches[0]
+            if args.json:
+                payload = {
+                    "ok": False,
+                    "query": q,
+                    "matches": [],
+                    "warnings": w,
+                    "reason": f"No matching packages found for '{q}'.",
+                    "suggestion": f'Check spelling, enable more managers (`orbo managers list`), or run `orbo ask "{q}"`.',
+                }
+                if extra_json:
+                    payload.update(extra_json)
+                print_json(payload)
+            else:
+                print(format_package_matches(q, [], w))
+            return 1
+    elif multi:
         if not args.json:
             sys.stderr.write(f"[orbo] Searching {total_q} packages in parallel: {', '.join(queries)}…\n")
             sys.stderr.flush()
@@ -711,7 +743,16 @@ def _run_get_selection_and_install(
             elif item["status"] == "skipped":
                 final_results.append({"ok": True, "query": q, "status": "skipped"})
         if args.json:
-            print_json({"ok": all_ok, "multi": True, "dry_run": args.dry_run, "queries": queries, "results": final_results})
+            payload_empty: dict[str, Any] = {
+                "ok": all_ok,
+                "multi": True,
+                "dry_run": args.dry_run,
+                "queries": queries,
+                "results": final_results,
+            }
+            if extra_json:
+                payload_empty.update(extra_json)
+            print_json(payload_empty)
         else:
             skip_cnt = sum(1 for r in final_results if r.get("status") == "skipped")
             fail_cnt = sum(1 for r in final_results if not r.get("ok"))
@@ -875,7 +916,7 @@ def _run_get_selection_and_install(
             return early
     else:
         with InstallSession(
-            action="get",
+            action=action_name,
             label=", ".join(queries),
             paths=paths,
             config=config,
@@ -914,9 +955,21 @@ def _run_get_selection_and_install(
 
     if args.json:
         if not multi:
-            print_json(final_results[0])
+            single_out = dict(final_results[0])
+            if extra_json:
+                single_out.update(extra_json)
+            print_json(single_out)
         else:
-            print_json({"ok": all_ok, "multi": True, "dry_run": args.dry_run, "queries": queries, "results": final_results})
+            multi_out: dict[str, Any] = {
+                "ok": all_ok,
+                "multi": True,
+                "dry_run": args.dry_run,
+                "queries": queries,
+                "results": final_results,
+            }
+            if extra_json:
+                multi_out.update(extra_json)
+            print_json(multi_out)
     elif multi:
         ok_cnt = sum(1 for r in final_results if r.get("ok") and r.get("status") != "skipped")
         skip_cnt = sum(1 for r in final_results if r.get("status") == "skipped")
@@ -961,6 +1014,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
                 dry_run=args.dry_run,
                 offline=args.offline,
                 force=args.force,
+                no_sudo=args.no_sudo,
             )
             ok = self_item.status != "failed"
             session.finish_item("orbo", ok=ok, summary=self_item.status)
@@ -1006,6 +1060,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
                         dry_run=args.dry_run,
                         offline=args.offline,
                         force=args.force,
+                        no_sudo=args.no_sudo,
                     )
                     ok = self_item.status != "failed"
                     session.finish_item("orbo", ok=ok, summary=self_item.status)
@@ -1373,6 +1428,192 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     return 0 if all_ask_ok else 1
 
 
+def _cmd_setup(args: argparse.Namespace) -> int:
+    paths, config, registry = _load_runtime(bin_dir_override=args.bin_dir, apps_dir_override=args.apps_dir)
+    if args.allow_http:
+        config.allow_http_download = True
+
+    if args.offline:
+        msg = "Offline mode cannot query Gemini for `orbo setup` planning."
+        sug = "Remove `--offline` (or use `orbo get --offline <pkg>` for local package searches)."
+        if args.json:
+            print_json({"ok": False, "reason": msg, "suggestion": sug})
+        else:
+            print(f"{red('[FAILED]')} {msg}\n  Suggestion: {sug}")
+        return 1
+
+    profile = " ".join(args.profile).strip()
+    if not profile:
+        if is_interactive() and not args.json:
+            picked_profile = choose_setup_profile_interactive(SETUP_PRESETS)
+            if not picked_profile:
+                print("Cancelled.")
+                return 0
+            profile = picked_profile
+        else:
+            profile = "workspace"
+
+    cached_specs = None
+    target_model = (args.model or config.default_model or DEFAULT_GEMINI_MODEL).strip()
+    picked: list[Any] = []
+    plan: Any = None
+
+    while True:
+        if not args.json:
+            action_verb = "Probing hardware specs & installed packages, then asking" if cached_specs is None else "Refreshing suggestions with"
+            sys.stderr.write(f"[orbo] {action_verb} Gemini ({target_model}) for '{profile}'…\n")
+            sys.stderr.flush()
+
+        gen_kwargs: dict[str, Any] = {
+            "model_override": args.model,
+            "group_count": args.groups,
+        }
+        if cached_specs is not None:
+            gen_kwargs["specs"] = cached_specs
+
+        plan = generate_setup_plan(
+            profile,
+            paths,
+            config,
+            registry,
+            **gen_kwargs,
+        )
+        if not plan.ok:
+            if args.json:
+                print_json(plan.to_dict())
+            else:
+                print(format_setup_plan(plan))
+            return 1
+
+        if plan.specs is not None:
+            cached_specs = plan.specs
+
+        if not args.json:
+            print(format_setup_plan(plan))
+
+        if args.plan_only:
+            if args.json:
+                print_json({"ok": True, "plan_only": True, **plan.to_dict()})
+            return 0
+
+        all_sugs = plan.all_suggestions()
+        if args.dry_run:
+            picked = [
+                s for s in all_sugs
+                if not s.already_installed and (s.mandatory or args.all)
+            ]
+            if not picked:
+                picked = [
+                    g.suggestions[0]
+                    for g in plan.groups
+                    if g.suggestions and not g.suggestions[0].already_installed
+                ][:5]
+            if not picked and all_sugs:
+                picked = [all_sugs[0]]
+            break
+
+        if is_interactive() and not args.yes and not args.json:
+            print()
+            raw_res = pick_setup_suggestions(plan, return_outcome=True)
+            if isinstance(raw_res, SetupPickerOutcome):
+                outcome = raw_res
+            elif raw_res:
+                outcome = SetupPickerOutcome(action="confirm", selections=list(raw_res))
+            else:
+                outcome = SetupPickerOutcome(action="cancel", selections=[])
+
+            if outcome.action == "refresh":
+                continue
+            if outcome.action == "refine":
+                refined = prompt_refine_setup_argument(profile)
+                if not refined:
+                    print("Cancelled.")
+                    return 0
+                profile = refined
+                continue
+            if outcome.action == "none":
+                follow = choose_setup_none_followup_interactive(profile)
+                if follow == "refresh":
+                    continue
+                if follow == "refine":
+                    refined = prompt_refine_setup_argument(profile)
+                    if not refined:
+                        print("Cancelled.")
+                        return 0
+                    profile = refined
+                    continue
+                print("Cancelled.")
+                return 0
+            if outcome.action == "cancel" or not outcome.selections:
+                print("Cancelled.")
+                return 0
+            picked = outcome.selections
+            break
+
+        if args.yes:
+            picked = [
+                s for s in all_sugs
+                if not s.already_installed and (s.mandatory or args.all)
+            ]
+            if not picked:
+                note = "No uninstalled mandatory packages are required for this setup profile. Pass `--all` with `--yes` to install all suggested options, or run interactively to pick and choose."
+                if args.json:
+                    print_json({
+                        "ok": True,
+                        "profile": plan.profile,
+                        "setup_plan": plan.to_dict(),
+                        "results": [],
+                        "note": note,
+                    })
+                else:
+                    print(f"\n{yellow('[NOTE]')} {note}")
+                return 0
+            break
+
+        sug_cmd = f"orbo setup {profile} --yes" + (" --all" if not any(s.mandatory and not s.already_installed for s in all_sugs) else "")
+        if args.json:
+            print_json({
+                "ok": False,
+                "needs_confirmation": True,
+                "profile": plan.profile,
+                "setup_plan": plan.to_dict(),
+                "reason": "Confirmation required before searching and installing setup selections in non-interactive mode.",
+                "suggestion": f"Run interactively, preview with `orbo setup {profile} --dry-run`, or confirm via `{sug_cmd}`.",
+            })
+        else:
+            print(f"\n{yellow('[CONFIRM]')} Non-interactive run: review the groups above and confirm with `{sug_cmd}` (or `--dry-run`).")
+        return 1
+
+    if not args.json:
+        sys.stderr.write(f"[orbo] Searching {len(picked)} selected program(s) across enabled managers & registries…\n")
+        sys.stderr.flush()
+
+    resolved = resolve_setup_candidates(
+        picked,
+        config,
+        plan.specs,
+        prefer=args.prefer,
+        limit=args.limit,
+    )
+    presearched = [
+        (sug.package_query or sug.name, matches, warns)
+        for sug, matches, warns in resolved
+    ]
+    queries = [item[0] for item in presearched]
+    if args.dry_run:
+        args.yes = True
+    return _run_get_selection_and_install(
+        queries,
+        args,
+        paths,
+        config,
+        registry,
+        presearched=presearched,
+        action_name="setup",
+        extra_json={"profile": plan.profile, "setup_plan": plan.to_dict()},
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="orbo",
@@ -1439,6 +1680,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("-y", "--no-prompt", dest="no_prompt", action="store_true", help="Do not offer follow-up installation prompt.")
     p_ask.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_ask.set_defaults(func=_cmd_ask)
+
+    # setup
+    p_setup = sub.add_parser(
+        "setup",
+        help="Hardware-, desktop-, and inventory-aware Gemini setup planner with grouped interactive search & select installer.",
+    )
+    p_setup.add_argument("profile", nargs="*", help="Optional setup focus (e.g., workspace, ai tools, statistics R/julia). Omit for interactive preset/custom menu.")
+    p_setup.add_argument("--model", help=f"Override Gemini model (default: {DEFAULT_GEMINI_MODEL}).")
+    p_setup.add_argument("--groups", type=int, default=0, help="Target number of categories (0 = auto, packed into up to 4 interactive pages).")
+    p_setup.add_argument("--plan-only", action="store_true", help="Display the grouped setup plan and exit without installing.")
+    p_setup.add_argument("--prefer", "--via", dest="prefer", help="Restrict resolved installer routes to a specific manager.")
+    p_setup.add_argument("-i", "--select", "--interactive", dest="select", action="store_true", help="Always show route selection menu even when 1 match is found.")
+    p_setup.add_argument("--all", dest="all", action="store_true", help="With --yes or --dry-run, include all optional suggestions in addition to mandatory items.")
+    p_setup.add_argument("-y", "--yes", "--no-prompt", dest="yes", action="store_true", help="Skip confirmation and install mandatory (or --all) items using top ranked matches.")
+    p_setup.add_argument("--limit", type=int, default=8, help="Maximum number of installer routes per program (default: 8).")
+    p_setup.add_argument("--dry-run", action="store_true", help="Preview setup plan and resolved install routes without making changes.")
+    p_setup.add_argument("--offline", action="store_true", help="Fail cleanly if offline instead of calling Gemini.")
+    p_setup.add_argument("--allow-scripts", action="store_true", help="Permit execution of shell installer scripts (.sh).")
+    p_setup.add_argument("--allow-http", action="store_true", help="Allow insecure http:// URLs for this run.")
+    p_setup.add_argument("--no-sudo", action="store_true", help="Do not invoke sudo; fail with manual command suggestion instead.")
+    p_setup.add_argument("--no-auto-update", dest="no_auto_update", action="store_true", help="Skip automatic updates of outdated orbo-managed runtimes.")
+    p_setup.add_argument("--no-hooks", dest="no_hooks", action="store_true", help="Skip configured Gemini Lite hooks for this run.")
+    p_setup.add_argument("--allow-untrusted", dest="allow_untrusted", action="store_true", help="Proceed even if `warn_untrusted` flags a package.")
+    p_setup.add_argument("--bin-dir", help="Override target symlink/bin directory (default ~/.local/bin).")
+    p_setup.add_argument("--apps-dir", help="Override AppImage storage directory (default ~/Applications).")
+    p_setup.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_setup.set_defaults(func=_cmd_setup, name=None)
 
     # auth
     p_auth = sub.add_parser("auth", help="Manage Gemini API key, OAuth login, and default model (interactive when bare).")

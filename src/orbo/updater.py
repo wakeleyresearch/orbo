@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from . import __version__
 from .backups import create_backup_snapshot
@@ -19,10 +21,11 @@ from .installers import install_from_url, remove_tracked_install
 from .integrity import verify_install
 from .managers import _detect_orbo_source_dir
 from .models import TrackedInstall, UpdateItem
+from .net import download_to_dir
 from .pathmgr import ensure_bin_dir_in_path, ensure_manager_shell_env
 from .progress import get_active_session, run_logged_subprocess
 from .registry import Registry, utc_now_iso
-from .security import has_libfuse2, sudo_prefix
+from .security import SecurityError, has_libfuse2, sudo_prefix
 
 ORBO_UPSTREAM_REPO = "wakeleyresearch/orbo"
 ORBO_UPSTREAM_URL = f"https://github.com/{ORBO_UPSTREAM_REPO}"
@@ -397,23 +400,26 @@ def _is_newer_version(candidate: str, current: str) -> bool:
     return cand_final > curr_final
 
 
-def _fetch_orbo_latest_version(json_fetcher: JsonFetcher) -> tuple[str | None, str | None]:
-    """Query wakeleyresearch/orbo releases/latest (fallback to tags). Returns (version, error)."""
+def _fetch_orbo_latest_release(
+    json_fetcher: JsonFetcher,
+) -> tuple[str | None, dict[str, Any] | None, str | None]:
+    """Query wakeleyresearch/orbo releases/latest (fallback to tags). Returns (version, release_json, error)."""
     rel_url = f"https://api.github.com/repos/{ORBO_UPSTREAM_REPO}/releases/latest"
     try:
         rel = json_fetcher(rel_url)
         if isinstance(rel, dict) and rel.get("tag_name"):
-            return str(rel["tag_name"]).lstrip("vV"), None
+            return str(rel["tag_name"]).lstrip("vV"), rel, None
     except urllib.error.HTTPError as exc:
         code = exc.code
         try:
             exc.close()
         except Exception:
+            # Best-effort close of HTTP error response stream.
             pass
         if code != 404:
-            return None, f"GitHub API returned HTTP {code} while checking {ORBO_UPSTREAM_REPO}."
+            return None, None, f"GitHub API returned HTTP {code} while checking {ORBO_UPSTREAM_REPO}."
     except Exception as exc:
-        return None, f"Could not reach GitHub for {ORBO_UPSTREAM_REPO}: {exc}"
+        return None, None, f"Could not reach GitHub for {ORBO_UPSTREAM_REPO}: {exc}"
 
     tags_url = f"https://api.github.com/repos/{ORBO_UPSTREAM_REPO}/tags?per_page=15"
     try:
@@ -426,10 +432,105 @@ def _fetch_orbo_latest_version(json_fetcher: JsonFetcher) -> tuple[str | None, s
             ]
             if ver_tags:
                 ver_tags.sort(key=_parse_semver, reverse=True)
-                return ver_tags[0], None
+                return ver_tags[0], None, None
     except Exception as exc:
-        return None, f"Could not read tags for {ORBO_UPSTREAM_REPO}: {exc}"
-    return None, None
+        return None, None, f"Could not read tags for {ORBO_UPSTREAM_REPO}: {exc}"
+    return None, None, None
+
+
+def _fetch_orbo_latest_version(json_fetcher: JsonFetcher) -> tuple[str | None, str | None]:
+    """Query wakeleyresearch/orbo latest release/tag version."""
+    ver, _rel, err = _fetch_orbo_latest_release(json_fetcher)
+    return ver, err
+
+
+def _extract_release_asset(
+    release: dict[str, Any] | None,
+    suffix: str,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Return `(name, url, expected_sha256, sha256sums_url)` from a GitHub release dict."""
+    if not isinstance(release, dict):
+        return None, None, None, None
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        return None, None, None, None
+    sums_url: str | None = None
+    matched: tuple[str, str, str | None] | None = None
+    for a in assets:
+        if not isinstance(a, dict):
+            continue
+        aname = str(a.get("name") or "")
+        aurl = str(a.get("browser_download_url") or "")
+        if not aurl:
+            continue
+        if aname == "SHA256SUMS":
+            sums_url = aurl
+        elif matched is None and aname.endswith(suffix):
+            raw_digest = str(a.get("digest") or "")
+            sha = raw_digest.split("sha256:", 1)[1].lower() if raw_digest.startswith("sha256:") else None
+            matched = (aname, aurl, sha)
+    if matched is None:
+        return None, None, None, sums_url
+    return matched[0], matched[1], matched[2], sums_url
+
+
+def _detect_zipapp_path() -> Path | None:
+    """Return executing `.pyz` / zipapp archive Path when running from a Python zipapp."""
+    loader_arch = getattr(globals().get("__loader__"), "archive", None)
+    if isinstance(loader_arch, str) and loader_arch and Path(loader_arch).is_file():
+        return Path(loader_arch).resolve()
+    cur = Path(__file__).resolve()
+    for anc in cur.parents:
+        if anc.is_file() and anc.suffix == ".pyz":
+            return anc
+    if sys.argv and sys.argv[0]:
+        argv0 = Path(sys.argv[0])
+        if argv0.is_file():
+            try:
+                head = argv0.read_bytes()[:512]
+                if head.startswith(b"#!") and b"PK\x03\x04" in head:
+                    return argv0.resolve()
+            except OSError:
+                return None
+    return None
+
+
+def _detect_deb_self_install(
+    which_fn: Callable[[str], str | None],
+    runner: SelfCmdRunner,
+) -> bool:
+    """Return True when the active `orbo` installation is owned by Debian/APT (`dpkg`)."""
+    dpkg_query = which_fn("dpkg-query")
+    if not dpkg_query:
+        return False
+    in_dist_pkgs = Path(__file__).resolve().as_posix().startswith("/usr/lib/python3/dist-packages/")
+    argv0 = sys.argv[0] if sys.argv else ""
+    invoked_usr_bin = bool(argv0 and Path(argv0).name == "orbo" and which_fn("orbo") == "/usr/bin/orbo")
+    if not (in_dist_pkgs or invoked_usr_bin):
+        return False
+    proc = runner([dpkg_query, "-W", "-f=${Status}\n", "orbo"])
+    return proc.returncode == 0 and "install ok installed" in (proc.stdout or "")
+
+
+def _detect_apt_repo_candidate(
+    which_fn: Callable[[str], str | None],
+    runner: SelfCmdRunner,
+) -> str | None:
+    """Return candidate version if `orbo` has a remote APT repository source configured."""
+    apt_cache = which_fn("apt-cache")
+    if not apt_cache:
+        return None
+    proc = runner([apt_cache, "policy", "orbo"])
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout or ""
+    has_remote_repo = any(line.strip().startswith(("http://", "https://")) for line in out.splitlines())
+    if not has_remote_repo:
+        return None
+    m = re.search(r"^\s*Candidate:\s*(\S+)", out, re.MULTILINE)
+    if not m or m.group(1) == "(none)":
+        return None
+    return m.group(1).strip()
 
 
 def _default_self_cmd_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -453,11 +554,16 @@ def self_update_orbo(
     dry_run: bool = False,
     offline: bool = False,
     force: bool = False,
+    no_sudo: bool = False,
     json_fetcher: JsonFetcher | None = None,
     cmd_runner: SelfCmdRunner | None = None,
     source_dir_override: Path | None = None,
     use_source_dir: bool = True,
     which_fn: Callable[[str], str | None] = shutil.which,
+    deb_installed_override: bool | None = None,
+    apt_candidate_override: str | None = None,
+    zipapp_path_override: Path | None = None,
+    downloader: Callable[..., tuple[Path, str]] | None = None,
 ) -> UpdateItem:
     """Update orbo itself from https://github.com/wakeleyresearch/orbo."""
     current = __version__
@@ -473,7 +579,8 @@ def self_update_orbo(
 
     jfetch = json_fetcher or default_json_fetcher
     runner = cmd_runner or _default_self_cmd_runner
-    latest_ver, fetch_err = _fetch_orbo_latest_version(jfetch)
+    dl_fn = downloader or download_to_dir
+    latest_ver, release_dict, fetch_err = _fetch_orbo_latest_release(jfetch)
 
     source_dir = source_dir_override if source_dir_override is not None else (_detect_orbo_source_dir() if use_source_dir else None)
     git_bin = which_fn("git")
@@ -577,7 +684,256 @@ def self_update_orbo(
             message=f"Updated orbo from {ORBO_UPSTREAM_REPO} ({current} -> {new_ver}).",
         )
 
-    # 2. Standalone package/tool installation (uv tool / pipx / pip --user)
+    # 2. Debian / APT `.deb` package installation
+    is_deb = deb_installed_override if deb_installed_override is not None else _detect_deb_self_install(which_fn, runner)
+    if is_deb:
+        apt_cand = apt_candidate_override if apt_candidate_override is not None else _detect_apt_repo_candidate(which_fn, runner)
+        if apt_cand is not None:
+            if not _is_newer_version(apt_cand, current) and not force:
+                return UpdateItem(
+                    install_id="orbo-self",
+                    name="orbo",
+                    manager="apt",
+                    status="up_to_date",
+                    old_version=current,
+                    new_version=apt_cand,
+                    message=f"orbo {current} is already at the latest APT candidate ({apt_cand}).",
+                )
+            prefix = sudo_prefix(no_sudo=no_sudo)
+            if prefix is None:
+                return UpdateItem(
+                    install_id="orbo-self",
+                    name="orbo",
+                    manager="apt",
+                    status="failed",
+                    old_version=current,
+                    new_version=apt_cand,
+                    reason="APT upgrade for orbo requires sudo.",
+                    suggestion="Run manually: sudo apt-get update && sudo apt-get install --only-upgrade -y orbo",
+                )
+            if dry_run:
+                return UpdateItem(
+                    install_id="orbo-self",
+                    name="orbo",
+                    manager="apt",
+                    status="updated",
+                    old_version=current,
+                    new_version=apt_cand,
+                    message=f"[dry-run] Would upgrade orbo ({current} -> {apt_cand}) via: sudo apt-get update && sudo apt-get install --only-upgrade -y orbo",
+                )
+            apt_get = which_fn("apt-get") or "apt-get"
+            u_proc = runner([*prefix, apt_get, "update"])
+            if u_proc.returncode != 0:
+                err_line = (u_proc.stderr or u_proc.stdout or "").strip().splitlines()
+                return UpdateItem(
+                    install_id="orbo-self",
+                    name="orbo",
+                    manager="apt",
+                    status="failed",
+                    old_version=current,
+                    reason=err_line[-1] if err_line else "apt-get update failed.",
+                    suggestion="Run manually: sudo apt-get update && sudo apt-get install --only-upgrade -y orbo",
+                )
+            i_proc = runner([*prefix, apt_get, "install", "--only-upgrade", "-y", "orbo"])
+            if i_proc.returncode != 0:
+                err_line = (i_proc.stderr or i_proc.stdout or "").strip().splitlines()
+                return UpdateItem(
+                    install_id="orbo-self",
+                    name="orbo",
+                    manager="apt",
+                    status="failed",
+                    old_version=current,
+                    reason=err_line[-1] if err_line else "apt-get install --only-upgrade failed.",
+                    suggestion="Run manually: sudo apt-get install --only-upgrade -y orbo",
+                )
+            return UpdateItem(
+                install_id="orbo-self",
+                name="orbo",
+                manager="apt",
+                status="updated",
+                old_version=current,
+                new_version=apt_cand,
+                message=f"Updated orbo ({current} -> {apt_cand}) via APT repository.",
+            )
+
+        # Standalone .deb install (no APT repository configured): upgrade from GitHub Release .deb asset.
+        if fetch_err and not force:
+            return UpdateItem(
+                install_id="orbo-self",
+                name="orbo",
+                manager="deb",
+                status="failed",
+                old_version=current,
+                reason=fetch_err,
+                suggestion=f"Check network access or download the latest .deb from {ORBO_UPSTREAM_URL}/releases.",
+            )
+        if latest_ver and not _is_newer_version(latest_ver, current) and not force:
+            return UpdateItem(
+                install_id="orbo-self",
+                name="orbo",
+                manager="deb",
+                status="up_to_date",
+                old_version=current,
+                new_version=latest_ver,
+                message=f"orbo {current} is already at the latest .deb release ({latest_ver}) from {ORBO_UPSTREAM_REPO}.",
+            )
+        deb_name, deb_url, deb_sha, sums_url = _extract_release_asset(release_dict, ".deb")
+        if not deb_url:
+            return UpdateItem(
+                install_id="orbo-self",
+                name="orbo",
+                manager="deb",
+                status="failed",
+                old_version=current,
+                new_version=latest_ver,
+                reason=f"orbo is installed as a .deb package, and release {latest_ver or 'latest'} has no .deb asset attached.",
+                suggestion=f"Configure the orbo APT repo or check {ORBO_UPSTREAM_URL}/releases.",
+            )
+        prefix = sudo_prefix(no_sudo=no_sudo)
+        if prefix is None:
+            return UpdateItem(
+                install_id="orbo-self",
+                name="orbo",
+                manager="deb",
+                status="failed",
+                old_version=current,
+                new_version=latest_ver,
+                reason="Upgrading .deb package requires sudo.",
+                suggestion=f"Download {deb_url} and run: sudo apt-get install -y ./{deb_name}",
+            )
+        if dry_run:
+            return UpdateItem(
+                install_id="orbo-self",
+                name="orbo",
+                manager="deb",
+                status="updated",
+                old_version=current,
+                new_version=latest_ver or "latest",
+                message=f"[dry-run] Would download {deb_name} from {ORBO_UPSTREAM_REPO} and upgrade via apt-get.",
+            )
+        paths.staging_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(paths.staging_dir), prefix="orbo-deb-") as tmp:
+            try:
+                dl_deb, _ = dl_fn(
+                    deb_url,
+                    Path(tmp),
+                    allow_http=False,
+                    expected_sha256=deb_sha,
+                    checksum_url=sums_url,
+                )
+            except (SecurityError, urllib.error.URLError, TimeoutError, OSError) as exc:
+                return UpdateItem(
+                    install_id="orbo-self",
+                    name="orbo",
+                    manager="deb",
+                    status="failed",
+                    old_version=current,
+                    reason=f"Failed to download/verify {deb_name}: {exc}",
+                    suggestion=f"Download manually from {ORBO_UPSTREAM_URL}/releases.",
+                )
+            apt_get = which_fn("apt-get") or "apt-get"
+            proc = runner([*prefix, apt_get, "install", "-y", str(dl_deb)])
+            if proc.returncode != 0:
+                err_line = (proc.stderr or proc.stdout or "").strip().splitlines()
+                return UpdateItem(
+                    install_id="orbo-self",
+                    name="orbo",
+                    manager="deb",
+                    status="failed",
+                    old_version=current,
+                    reason=err_line[-1] if err_line else "apt-get .deb upgrade failed.",
+                    suggestion=f"Try installing {deb_name} manually with sudo apt-get install -y ./{deb_name}.",
+                )
+        return UpdateItem(
+            install_id="orbo-self",
+            name="orbo",
+            manager="deb",
+            status="updated",
+            old_version=current,
+            new_version=latest_ver or "latest",
+            message=f"Updated orbo ({current} -> {latest_ver or 'latest'}) via verified .deb package from {ORBO_UPSTREAM_REPO}.",
+        )
+
+    # 3. Single-file `.pyz` zipapp self-update
+    zipapp_path = zipapp_path_override if zipapp_path_override is not None else _detect_zipapp_path()
+    if zipapp_path is not None:
+        if fetch_err and not force:
+            return UpdateItem(
+                install_id="orbo-self",
+                name="orbo",
+                manager="zipapp",
+                status="failed",
+                old_version=current,
+                reason=fetch_err,
+                suggestion=f"Re-download `orbo.pyz` manually from {ORBO_UPSTREAM_URL}/releases.",
+            )
+        if latest_ver and not _is_newer_version(latest_ver, current) and not force:
+            return UpdateItem(
+                install_id="orbo-self",
+                name="orbo",
+                manager="zipapp",
+                status="up_to_date",
+                old_version=current,
+                new_version=latest_ver,
+                message=f"orbo {current} zipapp is already at the latest version ({latest_ver}) from {ORBO_UPSTREAM_REPO}.",
+            )
+        pyz_name, pyz_url, pyz_sha, sums_url = _extract_release_asset(release_dict, ".pyz")
+        if not pyz_url:
+            return UpdateItem(
+                install_id="orbo-self",
+                name="orbo",
+                manager="zipapp",
+                status="failed",
+                old_version=current,
+                new_version=latest_ver,
+                reason=f"Release {latest_ver or 'latest'} has no .pyz zipapp asset attached.",
+                suggestion=f"Update via `curl -fsSL {ORBO_UPSTREAM_URL}/raw/main/install.sh | bash`.",
+            )
+        if dry_run:
+            return UpdateItem(
+                install_id="orbo-self",
+                name="orbo",
+                manager="zipapp",
+                status="updated",
+                old_version=current,
+                new_version=latest_ver or "latest",
+                message=f"[dry-run] Would replace {zipapp_path} with verified {pyz_name} ({current} -> {latest_ver or 'latest'}).",
+            )
+        paths.staging_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(paths.staging_dir), prefix="orbo-pyz-") as tmp:
+            try:
+                dl_pyz, _ = dl_fn(
+                    pyz_url,
+                    Path(tmp),
+                    allow_http=False,
+                    expected_sha256=pyz_sha,
+                    checksum_url=sums_url,
+                )
+                staged = zipapp_path.with_name(f".{zipapp_path.name}.new")
+                shutil.copy2(dl_pyz, staged)
+                os.chmod(staged, 0o755)
+                os.replace(staged, zipapp_path)
+            except (SecurityError, urllib.error.URLError, TimeoutError, OSError) as exc:
+                return UpdateItem(
+                    install_id="orbo-self",
+                    name="orbo",
+                    manager="zipapp",
+                    status="failed",
+                    old_version=current,
+                    reason=f"Failed to replace zipapp {zipapp_path}: {exc}",
+                    suggestion=f"Check write permissions or re-download from {ORBO_UPSTREAM_URL}/releases.",
+                )
+        return UpdateItem(
+            install_id="orbo-self",
+            name="orbo",
+            manager="zipapp",
+            status="updated",
+            old_version=current,
+            new_version=latest_ver or "latest",
+            message=f"Updated orbo zipapp ({current} -> {latest_ver or 'latest'}) at {zipapp_path}.",
+        )
+
+    # 4. Standalone package/tool installation (uv tool / pipx / pip venv or --user)
     if fetch_err and not force:
         return UpdateItem(
             install_id="orbo-self",
@@ -600,18 +956,23 @@ def self_update_orbo(
             message=f"orbo {current} is already at the latest version ({latest_ver}) from {ORBO_UPSTREAM_REPO}.",
         )
 
-    git_spec = f"git+{ORBO_UPSTREAM_GIT_URL}"
+    _whl_name, whl_url, _whl_sha, _sums = _extract_release_asset(release_dict, ".whl")
+    install_spec = whl_url or f"git+{ORBO_UPSTREAM_GIT_URL}"
     uv_bin = which_fn("uv")
     pipx_bin = which_fn("pipx")
+    in_venv = sys.prefix != sys.base_prefix
     if uv_bin:
         mgr = "uv"
-        cmd = [uv_bin, "tool", "install", "--force", "--upgrade", git_spec]
+        cmd = [uv_bin, "tool", "install", "--force", "--upgrade", install_spec]
     elif pipx_bin:
         mgr = "pipx"
-        cmd = [pipx_bin, "install", "--force", git_spec]
+        cmd = [pipx_bin, "install", "--force", install_spec]
+    elif in_venv:
+        mgr = "pip"
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", install_spec]
     else:
         mgr = "pip"
-        cmd = [sys.executable, "-m", "pip", "install", "--user", "--upgrade", git_spec]
+        cmd = [sys.executable, "-m", "pip", "install", "--user", "--upgrade", install_spec]
 
     if dry_run:
         return UpdateItem(

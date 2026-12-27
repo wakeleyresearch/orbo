@@ -150,7 +150,13 @@ def _default_post_form(url: str, form_data: dict[str, str]) -> dict[str, Any]:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _default_post_json(url: str, payload: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+def _default_post_json(
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    *,
+    timeout: int = 20,
+) -> dict[str, Any]:
     body = json.dumps(payload).encode("utf-8")
     req_headers = {"Content-Type": "application/json", **headers}
     req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
@@ -158,7 +164,7 @@ def _default_post_json(url: str, payload: dict[str, Any], headers: dict[str, str
         req,
         allow_http=False,
         allow_file=False,
-        timeout=20,
+        timeout=timeout,
         allowed_auth_hosts={"oauth2.googleapis.com", "generativelanguage.googleapis.com"},
     ) as resp:
         return json.loads(resp.read().decode("utf-8"))
@@ -625,6 +631,8 @@ def call_gemini_json(
     *,
     model_override: str | None = None,
     temperature: float = 0.1,
+    timeout: int = 45,
+    allow_fallback: bool = True,
     post_json: HttpPostJson | None = None,
     post_form: Callable[[str, dict[str, str]], dict[str, Any]] | None = None,
 ) -> GeminiJsonResponse:
@@ -661,11 +669,11 @@ def call_gemini_json(
             headers["x-goog-user-project"] = auth.project_id
 
     models_to_try: list[str] = [primary_model]
-    for fb in DEFAULT_GEMINI_FALLBACK_MODELS:
-        if fb not in models_to_try:
-            models_to_try.append(fb)
+    if allow_fallback:
+        for fb in DEFAULT_GEMINI_FALLBACK_MODELS:
+            if fb not in models_to_try:
+                models_to_try.append(fb)
 
-    sender = post_json or _default_post_json
     resp_json: dict[str, Any] | None = None
     model = primary_model
     last_exc: Exception | None = None
@@ -674,7 +682,10 @@ def call_gemini_json(
         model = candidate_model
         endpoint = _build_endpoint(candidate_model, auth)
         try:
-            resp_json = sender(endpoint, payload, headers)
+            if post_json is not None:
+                resp_json = post_json(endpoint, payload, headers)
+            else:
+                resp_json = _default_post_json(endpoint, payload, headers, timeout=timeout)
             last_exc = None
             break
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:

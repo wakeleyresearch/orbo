@@ -123,7 +123,7 @@ class TestCliEndToEnd(unittest.TestCase):
         # 1. Version check
         ver = self.run_cli("--version")
         self.assertEqual(ver.returncode, 0)
-        self.assertEqual(__version__, "2.1.1")
+        self.assertEqual(__version__, "2.2.0")
         self.assertIn(f"orbo {__version__}", ver.stdout)
 
         # 2. Enable retain_logs via config and verify in doctor --json

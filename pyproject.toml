@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orbo"
-version = "2.1.1"
+version = "2.2.0"
 description = "Universal CLI installer, updater, integrity verifier, and Gemini-powered software advisor."
 readme = "README.md"
 requires-python = ">=3.11"

@@ -18,23 +18,73 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import Config, get_paths
+from .catalog import (
+    BUILTIN_OFFICIAL_PACKAGES as _KNOWN_OFFICIAL_PACKAGES,
+    KNOWN_MULTIWORD_PACKAGES,
+    is_known_multiword_package,
+    lookup_official_candidates,
+)
+from .config import AppPaths, Config, get_paths
 from .detect import USER_AGENT, _github_release_routes, default_json_fetcher
 from .managers import enabled_manager_names, resolve_manager_alias
 from .models import RouteCandidate
-from .security import normalize_host_arch
+from .security import normalize_host_arch, run_captured_cmd
 
 CmdRunner = Callable[[list[str], int], subprocess.CompletedProcess[str]]
 JsonFetcher = Callable[[str], Any]
 
 _NORM_RE = re.compile(r"[^a-z0-9]+")
-_SUFFIX_STRIP_RE = re.compile(r"[-_](?:releases|release|desktop|app|cli|bin|linux|client|official)$", re.IGNORECASE)
+_SUFFIX_STRIP_RE = re.compile(r"[-_](?:releases|release|desktop|app|cli|bin|linux|client|official|stable|browser)$", re.IGNORECASE)
 _SEARCH_CACHE_TTL_SECONDS = 300
 _NON_APP_PATTERNS: tuple[tuple[re.Pattern[str], int, str], ...] = (
     (re.compile(r"\b(?:type\s+definitions?|typescript\s+(?:types|definitions)|api\s+definitions?|\.d\.ts)\b", re.IGNORECASE), 45, "type definitions only — not a standalone app"),
     (re.compile(r"\b(?:icon\s+theme|gtk3?\s+theme|cursor\s+theme|color\s+scheme)\b", re.IGNORECASE), 35, "theme package — not the application"),
     (re.compile(r"\b(?:api\s+wrapper|sdk\s+for|client\s+library|bindings?\s+for|placeholder|stub\s+package)\b", re.IGNORECASE), 25, "library/SDK/wrapper package"),
+    (re.compile(r"\b(?:npm\s+packaged|mainly\s+used\s+to\s+install|wrapper\s+for\s+installing)\b", re.IGNORECASE), 35, "third-party wrapper/installer package — prefer official/native source"),
 )
+
+def _search_known_official(
+    query: str,
+    enabled: set[str],
+    *,
+    offline: bool = False,
+    paths: AppPaths | None = None,
+) -> tuple[list[PackageMatch], list[str]]:
+    """Return verified official vendor matches for known apps (including checksummed user catalog)."""
+    raw_cands, warns = lookup_official_candidates(
+        query,
+        enabled,
+        offline=offline,
+        paths=paths,
+        which_fn=shutil.which,
+    )
+    matches: list[PackageMatch] = []
+    for c in raw_cands:
+        route = RouteCandidate(
+            manager=c["manager"],
+            kind=c["kind"],
+            target=c["target"],
+            score=c["route_score"],
+            label=c["label"],
+            reason=c["route_reason"],
+            package_name=c["package_name"],
+            requires_sudo=bool(c.get("requires_sudo", False)),
+            metadata=dict(c.get("metadata") or {}),
+        )
+        matches.append(
+            PackageMatch(
+                route=route,
+                display_name=c["display_name"],
+                description=c.get("description", ""),
+                source=c.get("source", "official"),
+                match_score=int(c["match_score"]),
+                match_reason=c.get("match_reason", "official vendor package"),
+                verified=True,
+                source_url=c.get("source_url"),
+                metadata={"official_vendor": True},
+            )
+        )
+    return matches, warns
 
 
 def _inspect_non_app_penalty(name: str, description: str) -> tuple[int, str | None]:
@@ -107,8 +157,7 @@ class PackageMatch:
         }
 
 
-def _default_cmd_runner(cmd: list[str], timeout: int = 10) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout)
+_default_cmd_runner = run_captured_cmd
 
 
 def _norm(text: str) -> str:
@@ -272,11 +321,14 @@ def _search_apt(query: str, runner: CmdRunner) -> tuple[list[PackageMatch], list
     if not apt_cache:
         return [], []
     # Restrict search pattern to safe characters for apt-cache regex search.
-    safe_term = re.sub(r"[^a-zA-Z0-9._+-]", " ", query).strip()
-    if not safe_term:
+    # Convert whitespace to hyphen/dash pattern so multi-word queries like
+    # "google chrome" match Debian package names like "google-chrome-stable".
+    cleaned = re.sub(r"[^a-zA-Z0-9._+\s-]", "", query).strip()
+    if not cleaned:
         return [], []
+    safe_term = re.sub(r"\s+", "-", cleaned)
     try:
-        proc = runner([apt_cache, "search", "--names-only", safe_term], 8)
+        proc = runner([apt_cache, "search", "--names-only", "--", safe_term], 8)
     except (OSError, subprocess.SubprocessError) as exc:
         return [], [f"apt-cache search failed: {exc}"]
     if proc.returncode != 0:
@@ -565,6 +617,10 @@ def _search_npm(query: str, enabled: set[str], jfetch: JsonFetcher) -> tuple[lis
         ver = str(pkg.get("version") or "") or None
         desc = str(pkg.get("description") or "").strip()
         penalty, non_app_note = _inspect_non_app_penalty(name, desc)
+        if ver and ver.startswith("0.0.0-"):
+            penalty = max(penalty, 35)
+            if not non_app_note:
+                non_app_note = "prerelease 0.0.0-* npm package — prefer official/native source"
         has_bin = _npm_has_bin(name, jfetch)
         if has_bin is False:
             penalty = max(penalty, 40)
@@ -667,7 +723,8 @@ def search_packages(
     runner = cmd_runner or _default_cmd_runner
     jfetch = json_fetcher or default_json_fetcher
     pref_mgr = resolve_manager_alias(prefer) if prefer else None
-    cache_dir = (get_paths().cache_dir / "search_cache") if json_fetcher is None else None
+    paths_obj = get_paths()
+    cache_dir = (paths_obj.cache_dir / "search_cache") if json_fetcher is None else None
 
     tasks: list[Callable[[], tuple[list[PackageMatch], list[str]]]] = []
     if "flatpak" in enabled:
@@ -686,6 +743,15 @@ def search_packages(
 
     raw_matches: list[PackageMatch] = []
     warnings: list[str] = []
+
+    cat_matches, cat_warnings = _search_known_official(
+        cleaned,
+        enabled,
+        offline=offline,
+        paths=paths_obj,
+    )
+    raw_matches.extend(cat_matches)
+    warnings.extend(cat_warnings)
 
     if tasks:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(tasks), 6)) as pool:

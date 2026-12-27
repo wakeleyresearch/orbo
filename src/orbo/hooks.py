@@ -39,7 +39,7 @@ from .pathmgr import (
     shell_env_for_manager,
 )
 from .registry import Registry
-from .security import SCRIPT_RISK_PATTERNS, SecurityError, has_libfuse2, inspect_script_preview, safe_name, validate_url
+from .security import SCRIPT_RISK_PATTERNS, SecurityError, has_libfuse2, inspect_script_preview, run_captured_cmd, safe_name, validate_url
 
 CmdRunner = Callable[[list[str], int], subprocess.CompletedProcess[str]]
 
@@ -197,8 +197,7 @@ class RepairOutcome:
         }
 
 
-def _default_cmd_runner(cmd: list[str], timeout: int = 6) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=timeout)
+_default_cmd_runner = run_captured_cmd
 
 
 def _clamp_score(raw: Any, default: int = 3) -> int:
@@ -973,7 +972,7 @@ def _validate_gemini_repair(
         if not orbo_id or not value:
             return None
         try:
-            validate_url(value, allow_http=False)
+            validate_url(value, allow_http=False, allow_file=False)
         except SecurityError:
             return None
     elif action == "reinstall_via_route":
@@ -981,7 +980,7 @@ def _validate_gemini_repair(
             return None
         if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", value):
             try:
-                validate_url(value, allow_http=False)
+                validate_url(value, allow_http=False, allow_file=False)
             except SecurityError:
                 return None
     elif action == "repair_manager":
@@ -1217,7 +1216,7 @@ def apply_repair_actions(
                 outcomes.append(RepairOutcome(proposal=prop, status="failed", message=f"Tracked record '{prop.target}' not found."))
                 continue
             try:
-                validate_url(prop.value, allow_http=False)
+                validate_url(prop.value, allow_http=False, allow_file=False)
             except SecurityError as exc:
                 outcomes.append(RepairOutcome(proposal=prop, status="failed", message=f"Rejected unsafe URL: {exc}"))
                 continue

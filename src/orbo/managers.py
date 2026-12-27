@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 from .config import AppPaths, Config, get_paths
 from .models import ManagerStatus, SelfInstallAction
+from .net import DEFAULT_USER_AGENT, fetch_bytes as _net_fetch_bytes, stream_download as _net_stream_download
 from .pathmgr import (
     ensure_bin_dir_in_path,
     ensure_manager_shell_env,
@@ -32,10 +33,11 @@ from .security import (
     normalize_host_arch,
     safe_extract_tar,
     sha256_file,
+    sudo_prefix,
     validate_url,
 )
 
-USER_AGENT = "orbo/2.0 (+https://github.com/wakeleyresearch/orbo)"
+USER_AGENT = DEFAULT_USER_AGENT
 
 FLATHUB_REPO_URL = "https://dl.flathub.org/repo/flathub.flatpakrepo"
 BREW_INSTALL_SCRIPT_URL = "https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh"
@@ -126,15 +128,6 @@ class ManagerSpec:
     script_url: str | None = None
 
 
-def _sudo_prefix(*, no_sudo: bool = False) -> list[str] | None:
-    if os.geteuid() == 0:
-        return []
-    if no_sudo:
-        return None
-    sudo = shutil.which("sudo")
-    return [sudo] if sudo else None
-
-
 def _apt_package_available(pkg: str) -> bool:
     """Return True if an apt package candidate exists in the local apt cache."""
     apt_cache = shutil.which("apt-cache")
@@ -168,7 +161,7 @@ def _native_pkg_cmd(
     """Return (cmd, requires_sudo, manual_cmd_hint) for the host's native package manager."""
     pkg_map = dict(packages)
     requires_sudo = os.geteuid() != 0
-    prefix = _sudo_prefix(no_sudo=no_sudo)
+    prefix = sudo_prefix(no_sudo=no_sudo)
 
     def _wrap(base: list[str]) -> tuple[list[str] | None, bool, str]:
         hint = ("sudo " if requires_sudo else "") + " ".join(base)
@@ -832,44 +825,32 @@ def _github_headers() -> dict[str, str]:
 
 
 def _fetch_bytes(url: str, *, max_bytes: int = 16 * 1024 * 1024, timeout: int = 30, headers: dict[str, str] | None = None) -> bytes:
-    validate_url(url, allow_http=False)
     req_headers = {"User-Agent": USER_AGENT}
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = resp.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise SecurityError(f"Download from {url} exceeded limit of {max_bytes} bytes.")
-    return data
+    return _net_fetch_bytes(
+        url,
+        allow_http=False,
+        allow_file=False,
+        max_bytes=max_bytes,
+        timeout=timeout,
+        headers=req_headers,
+        allowed_auth_hosts={"api.github.com"},
+    )
 
 
 def _download_to_file(url: str, dest: Path, *, max_bytes: int = 256 * 1024 * 1024, timeout: int = 60) -> str:
-    validate_url(url, allow_http=False)
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    session = get_active_session()
-    dl_start = time.monotonic()
-    total = 0
-    with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as out:
-        content_length: int | None = None
-        raw_cl = resp.headers.get("Content-Length")
-        if raw_cl:
-            try:
-                parsed_cl = int(raw_cl)
-                if parsed_cl > 0:
-                    content_length = parsed_cl
-            except ValueError:
-                pass
-        while chunk := resp.read(256 * 1024):
-            total += len(chunk)
-            if total > max_bytes:
-                dest.unlink(missing_ok=True)
-                raise SecurityError(f"Download from {url} exceeded safety cap.")
-            out.write(chunk)
-            if session is not None:
-                session.update_download(total, content_length, label=dest.name, started_at=dl_start)
-    return sha256_file(dest)
+    _, digest = _net_stream_download(
+        url,
+        dest,
+        allow_http=False,
+        allow_file=False,
+        max_bytes=max_bytes,
+        timeout=timeout,
+        headers={"User-Agent": USER_AGENT},
+        allowed_auth_hosts={"api.github.com"},
+    )
+    return digest
 
 
 def _atomic_install_binary(src: Path, dest: Path) -> None:
@@ -1216,7 +1197,7 @@ def ensure_flathub_remote(
     if prefer_user_scope:
         cmd = [flatpak_bin, "remote-add", "--user", "--if-not-exists", "flathub", FLATHUB_REPO_URL]
     else:
-        prefix = _sudo_prefix(no_sudo=no_sudo)
+        prefix = sudo_prefix(no_sudo=no_sudo)
         if prefix is None:
             cmd = [flatpak_bin, "remote-add", "--user", "--if-not-exists", "flathub", FLATHUB_REPO_URL]
         else:

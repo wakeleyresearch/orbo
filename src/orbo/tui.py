@@ -18,6 +18,8 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence, TextIO
 
+from .output import _paint, _use_color
+
 try:
     import termios
     import tty
@@ -59,18 +61,6 @@ def is_interactive(stream: TextIO | None = None) -> bool:
     """Return True when stdin and output stream are interactive TTYs."""
     target_out = stream if stream is not None else sys.stdout
     return bool(sys.stdin.isatty() and target_out.isatty())
-
-
-def _use_color(out: TextIO) -> bool:
-    if os.environ.get("NO_COLOR"):
-        return False
-    return bool(getattr(out, "isatty", lambda: False)())
-
-
-def _paint(text: str, code: str, out: TextIO) -> str:
-    if not _use_color(out):
-        return text
-    return f"\033[{code}m{text}\033[0m"
 
 
 def _strip_ansi(text: str) -> str:

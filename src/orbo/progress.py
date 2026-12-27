@@ -100,6 +100,13 @@ def get_active_session() -> InstallSession | None:
     return _ACTIVE_SESSION.get()
 
 
+def clear_active_inline() -> None:
+    """Clear any active inline progress bar so stdout/prompts start cleanly at column 0."""
+    session = _ACTIVE_SESSION.get()
+    if session is not None:
+        session.clear_inline()
+
+
 class InstallSession:
     """Live progress bar, ETA estimator, rolling log viewer, and disk log retainer."""
 
@@ -173,6 +180,11 @@ class InstallSession:
             return max(50, min(140, cols))
         except Exception:
             return 90
+
+    def clear_inline(self) -> None:
+        """Erase the current inline progress bar line without finalizing the session."""
+        with self._lock:
+            self._clear_inline_locked()
 
     def _clear_inline_locked(self) -> None:
         if self._inline_active and self.enabled and self.is_tty:
@@ -441,6 +453,20 @@ def run_logged_subprocess(
     if session is not None:
         session.set_phase(f"Running {phase_label}")
         session.log(f"$ {cmd_display}", show_inline=False)
+
+    # Interactive `sudo` writes its password prompt directly to /dev/tty; clear the
+    # progress bar and hand over the terminal so the prompt never collides inline.
+    needs_sudo_tty = (
+        not interactive_io
+        and stdin_text is None
+        and bool(cmd)
+        and Path(cmd[0]).name == "sudo"
+        and "-n" not in cmd[1:]
+        and "--non-interactive" not in cmd[1:]
+        and sys.stdin.isatty()
+    )
+    if needs_sudo_tty:
+        interactive_io = True
 
     if interactive_io:
         if session is not None:

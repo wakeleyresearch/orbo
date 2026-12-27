@@ -430,8 +430,10 @@ def ensure_bin_dir_in_path(
 # --- Manager-specific shell & PATH discovery ---
 
 
-def _build_brew_hook(brew_bin: Path) -> ShellHook:
+def _build_brew_hook(brew_bin: Path) -> ShellHook | None:
     brew_str = str(brew_bin)
+    if not _is_safe_path_for_rc(brew_str):
+        return None
     return ShellHook(
         name="brew",
         posix_snippet=f'if [ -x "{brew_str}" ]; then\n  eval "$({brew_str} shellenv)"\nfi',
@@ -441,11 +443,15 @@ def _build_brew_hook(brew_bin: Path) -> ShellHook:
     )
 
 
-def _build_nix_hook(profile_sh: Path, profile_fish: Path | None, bin_dir: Path) -> ShellHook:
+def _build_nix_hook(profile_sh: Path, profile_fish: Path | None, bin_dir: Path) -> ShellHook | None:
     sh_str = str(profile_sh)
     bin_str = str(bin_dir)
+    if not (_is_safe_path_for_rc(sh_str) and _is_safe_path_for_rc(bin_str)):
+        return None
     if profile_fish is not None:
         fish_str = str(profile_fish)
+        if not _is_safe_path_for_rc(fish_str):
+            return None
         fish_snippet = (
             f'if test -e "{fish_str}"\n'
             f'    source "{fish_str}"\n'
@@ -516,17 +522,23 @@ def shell_env_for_manager(
             home_dir / ".linuxbrew" / "bin" / "brew",
         ]
         chosen = next((p for p in brew_candidates if p.is_file()), Path("/home/linuxbrew/.linuxbrew/bin/brew"))
-        hooks.append(_build_brew_hook(chosen))
+        brew_hk = _build_brew_hook(chosen)
+        if brew_hk is not None:
+            hooks.append(brew_hk)
     elif mgr == "nix":
         daemon_sh = Path("/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh")
         daemon_fish = Path("/nix/var/nix/profiles/default/etc/profile.d/nix-daemon.fish")
         user_sh = home_dir / ".nix-profile" / "etc" / "profile.d" / "nix.sh"
         user_fish = home_dir / ".nix-profile" / "etc" / "profile.d" / "nix.fish"
         if daemon_sh.is_file():
-            hooks.append(_build_nix_hook(daemon_sh, daemon_fish if daemon_fish.is_file() else None, Path("/nix/var/nix/profiles/default/bin")))
+            nix_hk = _build_nix_hook(daemon_sh, daemon_fish if daemon_fish.is_file() else None, Path("/nix/var/nix/profiles/default/bin"))
+            if nix_hk is not None:
+                hooks.append(nix_hk)
             dirs.append(home_dir / ".nix-profile" / "bin")
         elif user_sh.is_file():
-            hooks.append(_build_nix_hook(user_sh, user_fish if user_fish.is_file() else None, home_dir / ".nix-profile" / "bin"))
+            nix_hk = _build_nix_hook(user_sh, user_fish if user_fish.is_file() else None, home_dir / ".nix-profile" / "bin")
+            if nix_hk is not None:
+                hooks.append(nix_hk)
         else:
             dirs.append(home_dir / ".nix-profile" / "bin")
     return dirs, hooks
@@ -659,7 +671,9 @@ def detect_new_script_shell_env(
         if not (cur_bins - prev_bins):
             continue
         if directory.as_posix().endswith(("linuxbrew/bin", ".linuxbrew/bin")) and (directory / "brew").is_file():
-            new_hooks.append(_build_brew_hook(directory / "brew"))
+            brew_hk = _build_brew_hook(directory / "brew")
+            if brew_hk is not None:
+                new_hooks.append(brew_hk)
             continue
         key = str(directory.resolve())
         if key not in seen and key not in _SYSTEM_DEFAULT_PATH_DIRS:
@@ -682,7 +696,7 @@ def detect_deb_extra_bin_dirs(package_name: str, *, path_env: str | None = None)
         return []
     try:
         proc = subprocess.run(
-            [dpkg, "-L", package_name],
+            [dpkg, "-L", "--", package_name],
             check=False,
             capture_output=True,
             text=True,

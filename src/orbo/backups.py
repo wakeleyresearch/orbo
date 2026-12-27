@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -159,10 +160,9 @@ def create_backup_snapshot(
             _copy_entry(orig, payload_dir / role)
             backed_up_paths[role] = str(orig)
     except OSError:
-        try:
+        # Best-effort cleanup of partial snapshot directory after copy failure.
+        with contextlib.suppress(SecurityError, OSError):
             safe_remove_managed_dir(snap_dir, paths.backup_dir)
-        except (SecurityError, OSError):
-            pass
         return None
 
     symlinks: list[dict[str, str]] = []

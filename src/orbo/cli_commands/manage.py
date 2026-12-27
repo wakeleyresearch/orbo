@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ..ai import auth_status_summary, clear_auth, run_oauth_login, save_api_key
+from ..ai import auth_status_summary, clear_auth, describe_signin_error, perform_browser_signin, save_api_key
 from ..config import (
     Config,
     HOOK_SPECS,
@@ -120,19 +120,20 @@ def cmd_auth(args: argparse.Namespace) -> int:
         return 0
 
     if action == "login":
-        cs_path = Path(args.client_secrets).expanduser() if args.client_secrets else None
-        ok, msg, suggestion = run_oauth_login(
+        cfg_path = Path(args.client_secrets).expanduser() if args.client_secrets else None
+        ok, status_code = perform_browser_signin(
             paths,
-            client_secrets_path=cs_path,
+            config_file_path=cfg_path,
             project_id=args.project,
             open_browser=not args.no_browser,
         )
         if ok:
-            print(f"{green('[OK]')} {msg}")
+            print(f"{green('[OK]')} Signed in via Google OAuth. Credentials saved securely (mode 0600).")
             return 0
-        print(f"{red('[FAILED]')} {msg}")
-        if suggestion:
-            print(f"  Suggestion: {suggestion}")
+        failure_msg, failure_hint = describe_signin_error(status_code)
+        print(f"{red('[FAILED]')} {failure_msg}")
+        if failure_hint:
+            print(f"  Suggestion: {failure_hint}")
         return 1
 
     if action == "logout":

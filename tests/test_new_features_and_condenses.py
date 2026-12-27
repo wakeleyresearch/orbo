@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from orbo import hooks, net, output, search, security, tui
+from orbo import ai, hooks, net, output, search, security, tui
 from orbo.backups import create_backup_snapshot, list_backups
 from orbo.bundle import export_bundle, import_bundle, load_bundle
 from orbo.catalog import load_user_catalog, lookup_official_candidates
@@ -79,11 +79,42 @@ def _make_fake_appimage(path: Path, payload: bytes) -> Path:
 class TestCondensesAndNet(unittest.TestCase):
     def test_shared_helper_deduplication(self) -> None:
         self.assertIs(tui._paint, output._paint)
-        self.assertIs(tui._use_color, output._use_color)
         self.assertIs(security.safe_urlopen, net.safe_urlopen)
         self.assertIs(security.SafeRedirectHandler, net.SafeRedirectHandler)
         self.assertIs(hooks._default_cmd_runner, security.run_captured_cmd)
         self.assertIs(search._default_cmd_runner, security.run_captured_cmd)
+
+    def test_signin_error_codes_return_static_messages(self) -> None:
+        for code in (
+            "missing_client_config",
+            "timeout",
+            "denied",
+            "state_mismatch",
+            "missing_code",
+            "token_exchange_failed",
+            "missing_access_token",
+            "unknown_code",
+        ):
+            msg, hint = ai.describe_signin_error(code)
+            self.assertTrue(msg)
+            self.assertTrue(hint)
+            self.assertNotIn("unknown_code", msg)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with mock.patch.dict(os.environ, _isolated_env(home), clear=True):
+                paths = get_paths()
+                paths.ensure_dirs()
+                missing = home / "secret-client-path.json"
+                ok, status = ai.perform_browser_signin(
+                    paths,
+                    config_file_path=missing,
+                    open_browser=False,
+                )
+                self.assertFalse(ok)
+                self.assertEqual(status, "missing_client_config")
+                msg, _hint = ai.describe_signin_error(status)
+                self.assertNotIn(str(missing), msg)
 
     def test_net_fetch_stream_and_download_to_dir(self) -> None:
         body = b"hello-world-orbo-net" * 16

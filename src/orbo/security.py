@@ -152,7 +152,7 @@ def has_libfuse2() -> bool:
             if proc.returncode == 0 and "libfuse.so.2" in proc.stdout:
                 return True
         except (OSError, subprocess.SubprocessError):
-            pass
+            return False  # ldconfig unavailable or failed; assume libfuse2 not present.
     return False
 
 

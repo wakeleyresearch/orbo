@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -23,7 +22,6 @@ from .net import DEFAULT_USER_AGENT, fetch_bytes as _net_fetch_bytes, stream_dow
 from .pathmgr import (
     ensure_bin_dir_in_path,
     ensure_manager_shell_env,
-    is_in_path,
     prepend_process_path,
 )
 from .progress import get_active_session, run_logged_subprocess
@@ -32,9 +30,7 @@ from .security import (
     inspect_script_preview,
     normalize_host_arch,
     safe_extract_tar,
-    sha256_file,
     sudo_prefix,
-    validate_url,
 )
 
 USER_AGENT = DEFAULT_USER_AGENT

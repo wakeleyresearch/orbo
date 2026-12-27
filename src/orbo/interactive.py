@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shlex
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence, TextIO
 
@@ -42,12 +43,18 @@ from .managers import (
     list_managers,
 )
 from .models import SelfInstallAction, TrackedInstall
+from .output import _paint
+from .setup import paginate_setup_groups
 from .tui import (
     CheckItem,
     InputFn,
     KeyReader,
     SecretFn,
     SelectOption,
+    _RawSession,
+    _can_use_raw_mode,
+    _term_size,
+    _window_bounds,
     prompt_confirm_choice,
     prompt_text,
     reorder_list,
@@ -2274,3 +2281,445 @@ def pick_package_match(
     if picked == "__skip__":
         return None
     return picked
+
+
+def choose_setup_profile_interactive(
+    presets: Sequence[tuple[str, str, str]],
+    *,
+    key_reader: KeyReader | None = None,
+    input_fn: InputFn | None = None,
+    out: TextIO | None = None,
+) -> str | None:
+    """Interactive setup focus chooser when running `orbo setup` with no argument."""
+    options = [
+        SelectOption(value=key, label=label, description=desc, badge="preset")
+        for key, label, desc in presets
+    ]
+    options.append(
+        SelectOption(
+            value="__custom__",
+            label="Custom setup focus (describe to Gemini)…",
+            description="Enter any domain, stack, or workflow (e.g., 'embedded Rust ESP32', 'video editing KDE')",
+            badge="custom",
+        )
+    )
+    chosen = select_one(
+        "Choose a workstation / domain setup profile",
+        options,
+        subtitle="Gemini will tailor program groups to your hardware specs and what is already installed.",
+        key_reader=key_reader,
+        input_fn=input_fn,
+        out=out,
+    )
+    if chosen is None:
+        return None
+    if chosen == "__custom__":
+        custom = prompt_text(
+            "Describe what you want to set up",
+            allow_empty=False,
+            input_fn=input_fn,
+            out=out,
+        )
+        return custom.strip() if custom else None
+    return str(chosen)
+
+
+@dataclass(slots=True)
+class SetupPickerOutcome:
+    """Result from interactive `orbo setup` grouped page selector."""
+
+    action: str  # confirm | refresh | refine | none | cancel
+    selections: list[Any] = field(default_factory=list)
+
+
+def choose_setup_none_followup_interactive(
+    profile: str,
+    *,
+    key_reader: KeyReader | None = None,
+    input_fn: InputFn | None = None,
+    out: TextIO | None = None,
+) -> str:
+    """Prompt for next action when the user selects none / clears all setup items."""
+    choice = select_one(
+        f"No programs selected for '{profile}'. What would you like to do next?",
+        [
+            SelectOption(
+                value="refresh",
+                label="Refresh suggestions",
+                description="Ask Gemini for a fresh batch of varied software recommendations",
+                badge="r",
+            ),
+            SelectOption(
+                value="refine",
+                label="Refine setup argument",
+                description="Edit or narrow your setup profile / prompt and regenerate categories",
+                badge="f",
+            ),
+            SelectOption(
+                value="cancel",
+                label="Cancel setup",
+                description="Exit without installing anything",
+                badge="q",
+            ),
+        ],
+        subtitle="Choose how to proceed after selecting none.",
+        default_index=0,
+        key_reader=key_reader,
+        input_fn=input_fn,
+        out=out,
+    )
+    return str(choice) if choice in {"refresh", "refine", "cancel"} else "cancel"
+
+
+def prompt_refine_setup_argument(
+    current_profile: str,
+    *,
+    input_fn: InputFn | None = None,
+    out: TextIO | None = None,
+) -> str | None:
+    """Prompt the user to edit or refine their `orbo setup` profile/argument."""
+    refined = prompt_text(
+        "Refine setup argument",
+        default=current_profile,
+        subtitle="Adjust or narrow what Gemini should plan for (enter '!cancel' to abort).",
+        allow_empty=False,
+        input_fn=input_fn,
+        out=out,
+    )
+    return refined.strip() if refined else None
+
+
+def _build_setup_pages_state(
+    plan: Any,
+    *,
+    max_pages: int = 4,
+) -> tuple[
+    list[list[Any]],
+    list[list[CheckItem]],
+    list[Any],
+    dict[int, bool],
+    dict[int, int],
+]:
+    """Convert `plan.groups` into <=4 UI pages while preserving category and pairing cohesion."""
+    pages = paginate_setup_groups(plan.groups, max_pages=max_pages)
+    ordered_suggestions: list[Any] = []
+    checked_by_id: dict[int, bool] = {}
+    global_num_by_id: dict[int, int] = {}
+    page_rows: list[list[CheckItem]] = []
+
+    for page_groups in pages:
+        rows: list[CheckItem] = []
+        for grp in page_groups:
+            rows.append(
+                CheckItem(
+                    value=None,
+                    label=f"── {grp.title} ──",
+                    checked=False,
+                    description=grp.description or "category",
+                    badge="group",
+                    disabled=True,
+                )
+            )
+            for s in grp.suggestions:
+                ordered_suggestions.append(s)
+                sid = id(s)
+                global_num_by_id[sid] = len(ordered_suggestions)
+                checked_by_id[sid] = bool(s.mandatory) and not bool(s.already_installed)
+                tags: list[str] = []
+                if s.preferred_route:
+                    tags.append(s.preferred_route)
+                if s.mandatory:
+                    tags.append("MANDATORY")
+                if getattr(s, "pairing_group", ""):
+                    tags.append(f"pair: {s.pairing_group}")
+                if s.already_installed:
+                    tags.append("installed")
+                desc = s.why_for_system or s.summary
+                if s.already_installed and s.installed_source:
+                    desc = f"[already present: {s.installed_source}] {desc}"
+                rows.append(
+                    CheckItem(
+                        value=s,
+                        label=s.name,
+                        checked=checked_by_id[sid],
+                        badge=" · ".join(tags),
+                        description=desc,
+                        disabled=False,
+                    )
+                )
+        page_rows.append(rows)
+
+    return pages, page_rows, ordered_suggestions, checked_by_id, global_num_by_id
+
+
+def _apply_select_all_setup(
+    ordered_suggestions: Sequence[Any],
+    checked_by_id: dict[int, bool],
+) -> int:
+    """Select all net-new items across all pages (or all items if all are already present)."""
+    net_new = [s for s in ordered_suggestions if not bool(s.already_installed)]
+    targets = net_new if net_new else list(ordered_suggestions)
+    for s in targets:
+        checked_by_id[id(s)] = True
+    return len(targets)
+
+
+def _fallback_pick_setup_suggestions(
+    plan: Any,
+    pages: list[list[Any]],
+    page_rows: list[list[CheckItem]],
+    ordered_suggestions: list[Any],
+    checked_by_id: dict[int, bool],
+    global_num_by_id: dict[int, int],
+    *,
+    input_fn: InputFn,
+    out: TextIO,
+) -> SetupPickerOutcome:
+    current_page = 0
+    total_pages = len(pages)
+    while True:
+        total_sel = sum(1 for s in ordered_suggestions if checked_by_id.get(id(s), False))
+        out.write(
+            f"\n{_paint(f'Pick programs for {plan.profile!r}', '1', out)}  "
+            f"[Page {current_page + 1}/{total_pages}]  ({total_sel} selected across all pages)\n"
+        )
+        if total_pages > 1:
+            tab_labels = []
+            for p_idx, p_grps in enumerate(pages):
+                titles = " + ".join(g.title for g in p_grps)
+                mark = "*" if p_idx == current_page else ""
+                tab_labels.append(f"{mark}{p_idx + 1}:{titles}{mark}")
+            out.write(f"Pages: {' | '.join(tab_labels)}\n")
+        out.write("Only missing mandatory runtimes/pairings are pre-checked.\n")
+
+        for row in page_rows[current_page]:
+            if row.disabled:
+                desc = f" — {row.description}" if row.description else ""
+                out.write(f"  [-] {row.label}{desc}\n")
+                continue
+            sid = id(row.value)
+            gnum = global_num_by_id[sid]
+            box = "[x]" if checked_by_id.get(sid, False) else "[ ]"
+            badge = f" [{row.badge}]" if row.badge else ""
+            desc = f" — {row.description}" if row.description else ""
+            out.write(f"  {gnum:>2}. {box} {row.label}{badge}{desc}\n")
+
+        out.write(
+            "Commands: numbers toggle (e.g. '1 3'), '['/']' or 'prev'/'next' page, "
+            "'all', 'none'/'0', 'r' refresh, 'f' refine argument, Enter confirm/next-step, or 'q' cancel.\n"
+        )
+        out.flush()
+        try:
+            raw = input_fn("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            out.write("\n")
+            out.flush()
+            return SetupPickerOutcome(action="cancel")
+
+        low = raw.lower()
+        if low == "":
+            chosen = [s for s in ordered_suggestions if checked_by_id.get(id(s), False)]
+            if chosen:
+                return SetupPickerOutcome(action="confirm", selections=chosen)
+            return SetupPickerOutcome(action="none", selections=[])
+        if low in {"q", "quit", "cancel"}:
+            return SetupPickerOutcome(action="cancel")
+        if low in {"r", "refresh"}:
+            return SetupPickerOutcome(action="refresh")
+        if low in {"f", "refine"}:
+            return SetupPickerOutcome(action="refine")
+        if low in {"a", "all"}:
+            cnt = _apply_select_all_setup(ordered_suggestions, checked_by_id)
+            out.write(f"Selected {cnt} program(s) across {total_pages} page(s).\n")
+            out.flush()
+            continue
+        if low in {"n", "none", "0"}:
+            for sid in list(checked_by_id):
+                checked_by_id[sid] = False
+            out.write("Cleared all selections (press Enter for refresh/refine/cancel follow-up).\n")
+            out.flush()
+            continue
+        if low in {">", "]", "next"} and total_pages > 1:
+            current_page = (current_page + 1) % total_pages
+            continue
+        if low in {"<", "[", "prev", "back"} and total_pages > 1:
+            current_page = (current_page - 1) % total_pages
+            continue
+        if (low.startswith("p") and low[1:].isdigit()) or (low.startswith("page ") and low[5:].strip().isdigit()):
+            pnum = int(low[1:] if low.startswith("p") else low[5:].strip())
+            if 1 <= pnum <= total_pages:
+                current_page = pnum - 1
+                continue
+
+        tokens = low.replace(",", " ").split()
+        bad = False
+        for tok in tokens:
+            if not tok.isdigit() or not (1 <= int(tok) <= len(ordered_suggestions)):
+                out.write(f"Invalid selection or command: {tok!r}\n")
+                out.flush()
+                bad = True
+                break
+            sug = ordered_suggestions[int(tok) - 1]
+            checked_by_id[id(sug)] = not checked_by_id.get(id(sug), False)
+        if bad:
+            continue
+
+
+def pick_setup_suggestions(
+    plan: Any,
+    *,
+    return_outcome: bool = False,
+    max_pages: int = 4,
+    key_reader: KeyReader | None = None,
+    input_fn: InputFn | None = None,
+    out: TextIO | None = None,
+) -> Any:
+    """Grouped, paged (up to 4 pages) setup selector with all/none/refresh/refine keypresses."""
+    target = out if out is not None else sys.stdout
+    pages, page_rows, ordered_suggestions, checked_by_id, global_num_by_id = _build_setup_pages_state(
+        plan,
+        max_pages=max_pages,
+    )
+    if not ordered_suggestions:
+        empty = SetupPickerOutcome(action="none", selections=[])
+        return empty if return_outcome else []
+
+    if key_reader is None and (input_fn is not None or not _can_use_raw_mode(target)):
+        outcome = _fallback_pick_setup_suggestions(
+            plan,
+            pages,
+            page_rows,
+            ordered_suggestions,
+            checked_by_id,
+            global_num_by_id,
+            input_fn=input_fn or input,
+            out=target,
+        )
+        return outcome if return_outcome else outcome.selections
+
+    enabled_per_page: list[list[int]] = [
+        [idx for idx, row in enumerate(rows) if not row.disabled]
+        for rows in page_rows
+    ]
+    cursors = [idxs[0] if idxs else 0 for idxs in enabled_per_page]
+    current_page = 0
+    total_pages = len(pages)
+    _, term_rows = _term_size()
+    max_visible = max(6, term_rows - 9)
+    notice = ""
+
+    with _RawSession(target, key_reader=key_reader) as session:
+        while True:
+            rows = page_rows[current_page]
+            enabled_idxs = enabled_per_page[current_page]
+            cursor = cursors[current_page]
+            start, end = _window_bounds(cursor, len(rows), max_visible)
+            if start > 0 and cursor == start and rows[start - 1].disabled:
+                start -= 1
+                end = min(len(rows), start + max_visible)
+
+            total_sel = sum(1 for s in ordered_suggestions if checked_by_id.get(id(s), False))
+            lines = [
+                _paint(
+                    f"Pick programs for '{plan.profile}'  [Page {current_page + 1}/{total_pages}]  ({total_sel} selected)",
+                    "1",
+                    target,
+                )
+            ]
+            if total_pages > 1:
+                tabs: list[str] = []
+                for p_idx, p_grps in enumerate(pages):
+                    p_title = " + ".join(g.title for g in p_grps)
+                    p_sel = sum(
+                        1
+                        for g in p_grps
+                        for s in g.suggestions
+                        if checked_by_id.get(id(s), False)
+                    )
+                    suffix = f" ({p_sel})" if p_sel else ""
+                    chunk = f"[{p_idx + 1}: {p_title}{suffix}]" if p_idx == current_page else f"{p_idx + 1}: {p_title}{suffix}"
+                    tabs.append(_paint(chunk, "36;1", target) if p_idx == current_page else _paint(chunk, "2", target))
+                lines.append("  " + "  ".join(tabs))
+            lines.append(_paint("  Only missing mandatory runtimes/pairings are pre-checked.", "36", target))
+            page_hint = "←/→ or [/] page  •  " if total_pages > 1 else ""
+            lines.append(
+                _paint(
+                    f"  ↑/↓ move  •  Space toggle  •  {page_hint}a all  •  n none  •  r refresh  •  f refine  •  Enter confirm  •  q cancel",
+                    "2",
+                    target,
+                )
+            )
+            if start > 0:
+                lines.append(f"  ▲ {start} more above")
+            for idx in range(start, end):
+                item = rows[idx]
+                active = idx == cursor
+                marker = _paint(">", "36", target) if active else " "
+                if item.disabled:
+                    box = _paint("[-]", "2", target)
+                    label = _paint(item.label, "2", target)
+                elif checked_by_id.get(id(item.value), False):
+                    box = _paint("[x]", "32", target)
+                    label = _paint(item.label, "1", target) if active else item.label
+                else:
+                    box = "[ ]"
+                    label = _paint(item.label, "1", target) if active else item.label
+                badge = f" {_paint(f'[{item.badge}]', '33', target)}" if item.badge else ""
+                desc = f" — {item.description}" if item.description else ""
+                lines.append(f"  {marker} {box} {label}{badge}{desc}")
+            if end < len(rows):
+                lines.append(f"  ▼ {len(rows) - end} more below")
+            if notice:
+                lines.append(_paint(f"  ! {notice}", "33", target))
+            session.render(lines)
+
+            notice = ""
+            key = session.read_key()
+            if key in {"CTRL_C", "EOF", "ESC", "q", "Q"}:
+                session.clear()
+                outcome = SetupPickerOutcome(action="cancel")
+                return outcome if return_outcome else []
+            if key in {"r", "R"}:
+                session.clear()
+                outcome = SetupPickerOutcome(action="refresh")
+                return outcome if return_outcome else []
+            if key in {"f", "F"}:
+                session.clear()
+                outcome = SetupPickerOutcome(action="refine")
+                return outcome if return_outcome else []
+            if key in {"LEFT", "h", "H", "[", "PGUP"} and total_pages > 1:
+                current_page = (current_page - 1) % total_pages
+                continue
+            if key in {"RIGHT", "l", "L", "]", "PGDN"} and total_pages > 1:
+                current_page = (current_page + 1) % total_pages
+                continue
+            if key in {"UP", "k", "K"} and enabled_idxs:
+                pos = enabled_idxs.index(cursor) if cursor in enabled_idxs else 0
+                cursors[current_page] = enabled_idxs[(pos - 1) % len(enabled_idxs)]
+            elif key in {"DOWN", "j", "J"} and enabled_idxs:
+                pos = enabled_idxs.index(cursor) if cursor in enabled_idxs else 0
+                cursors[current_page] = enabled_idxs[(pos + 1) % len(enabled_idxs)]
+            elif key == "HOME" and enabled_idxs:
+                cursors[current_page] = enabled_idxs[0]
+            elif key == "END" and enabled_idxs:
+                cursors[current_page] = enabled_idxs[-1]
+            elif key == "SPACE" and enabled_idxs:
+                cur_item = rows[cursor]
+                if not cur_item.disabled and cur_item.value is not None:
+                    sid = id(cur_item.value)
+                    checked_by_id[sid] = not checked_by_id.get(sid, False)
+            elif key in {"a", "A"}:
+                cnt = _apply_select_all_setup(ordered_suggestions, checked_by_id)
+                notice = f"Selected all {cnt} available program(s) across {total_pages} page(s)."
+            elif key in {"n", "N"}:
+                for sid in list(checked_by_id):
+                    checked_by_id[sid] = False
+                notice = "Cleared all selections (press Enter for refresh/refine/cancel options)."
+            elif key == "ENTER":
+                chosen = [s for s in ordered_suggestions if checked_by_id.get(id(s), False)]
+                session.clear()
+                if chosen:
+                    outcome = SetupPickerOutcome(action="confirm", selections=chosen)
+                    return outcome if return_outcome else chosen
+                outcome = SetupPickerOutcome(action="none", selections=[])
+                return outcome if return_outcome else []

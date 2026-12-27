@@ -1,0 +1,7 @@
+# Local training artifacts & generated datasets/models (do not commit)
+out/
+data/processed/
+__pycache__/
+*.gguf
+*.safetensors
+*.bin

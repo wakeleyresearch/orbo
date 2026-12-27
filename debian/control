@@ -1,0 +1,26 @@
+Source: orbo
+Section: utils
+Priority: optional
+Maintainer: Wakeley Research <maintainers@wakeleyresearch.org>
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-sequence-python3,
+ pybuild-plugin-pyproject,
+ python3-all,
+ python3-setuptools
+Standards-Version: 4.7.0
+Homepage: https://github.com/wakeleyresearch/orbo
+Vcs-Git: https://github.com/wakeleyresearch/orbo.git
+Vcs-Browser: https://github.com/wakeleyresearch/orbo
+Rules-Requires-Root: no
+
+Package: orbo
+Architecture: all
+Depends: ${python3:Depends}, ${misc:Depends}, python3 (>= 3.11)
+Recommends: curl, ca-certificates
+Suggests: flatpak, snapd, pipx, git
+Description: Universal Linux CLI installer, updater, integrity verifier & Gemini advisor
+ Zero-dependency Python 3.11+ CLI that installs local packages, archives,
+ AppImages, .deb/.rpm bundles, and upstream URLs, verifies integrity,
+ tracks installations in SQLite, manages bulk/individual/self updates,
+ and integrates optional Gemini-powered recommendation, debugging & setup.

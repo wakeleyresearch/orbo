@@ -1,0 +1,14 @@
+#!/usr/bin/make -f
+export PYBUILD_NAME=orbo
+
+%:
+	dh $@ --buildsystem=pybuild
+
+override_dh_auto_install:
+	dh_auto_install
+	install -d debian/orbo/usr/share/bash-completion/completions
+	install -d debian/orbo/usr/share/zsh/vendor-completions
+	install -d debian/orbo/usr/share/fish/vendor_completions.d
+	PYTHONPATH=src python3 -m orbo completions bash > debian/orbo/usr/share/bash-completion/completions/orbo
+	PYTHONPATH=src python3 -m orbo completions zsh > debian/orbo/usr/share/zsh/vendor-completions/_orbo
+	PYTHONPATH=src python3 -m orbo completions fish > debian/orbo/usr/share/fish/vendor_completions.d/orbo.fish

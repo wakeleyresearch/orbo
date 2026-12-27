@@ -690,3 +690,71 @@ def format_bundle_import_result(summary: dict[str, Any]) -> str:
         f"Failed: {red(str(summary.get('failed', 0)))}"
     )
     return "\n".join(lines)
+
+
+def format_setup_plan(plan: Any) -> str:
+    """Format a `SetupPlanResult` showing hardware context, grouped suggestions, and mandatory flags."""
+    if not plan.ok:
+        lines = [f"{red('[FAILED]')} Setup planning failed for '{plan.profile}' (model: {plan.model})."]
+        if plan.reason:
+            lines.append(f"  {bold('Reason:')}     {plan.reason}")
+        if plan.suggestion:
+            lines.append(f"  {bold('Suggestion:')} {plan.suggestion}")
+        return "\n".join(lines)
+
+    lines = [bold(f"orbo setup plan for '{plan.profile}' ({plan.model} via {plan.auth_mode or 'auth'}):")]
+    specs = getattr(plan, "specs", None)
+    if specs is not None:
+        gpu_desc = specs.gpu_name or specs.gpu_vendor
+        if specs.cuda_available:
+            gpu_desc += " (CUDA)"
+        elif specs.rocm_available:
+            gpu_desc += " (ROCm)"
+        if specs.gpu_vram_mb:
+            gpu_desc += f" {specs.gpu_vram_mb} MB"
+        sess = f"{specs.desktop} · {specs.session_type}" if specs.desktop else specs.session_type
+        fuse_note = "libfuse2 ok" if specs.has_libfuse2 else "no libfuse2"
+        lines.append(
+            f"  System:   {specs.os_name} ({specs.arch}) · {specs.cpu_cores} cores · "
+            f"{specs.ram_total_gb} GB RAM · {specs.disk_free_gb} GB free · GPU: {gpu_desc} · {sess} · {fuse_note}"
+        )
+        lines.append(
+            f"  Tracked:  {len(specs.tracked_installs)} orbo-managed, "
+            f"{specs.total_discovered_packages} total discovered packages"
+        )
+    pages_helper = getattr(plan, "pages", None)
+    num_pages = len(pages_helper()) if callable(pages_helper) else max(1, min(4, len(plan.groups)))
+    if plan.overview:
+        lines.append(f"\n  {plan.overview}")
+    if plan.groups:
+        lines.append(f"  Layout:   {len(plan.groups)} categories across {num_pages} page(s)")
+
+    for grp in plan.groups:
+        lines.append(bold(f"\n  === {grp.title} ==="))
+        if grp.description:
+            lines.append(f"    {grp.description}")
+        for idx, s in enumerate(grp.suggestions, start=1):
+            tags: list[str] = []
+            if s.preferred_route:
+                tags.append(s.preferred_route)
+            if s.mandatory:
+                tags.append("MANDATORY")
+            if getattr(s, "pairing_group", ""):
+                tags.append(f"pair: {s.pairing_group}")
+            if s.already_installed:
+                tags.append(f"installed: {s.installed_source or 'yes'}")
+            badge = f" {cyan('[' + ', '.join(tags) + ']')}" if tags else ""
+            marker = green("*") if s.mandatory else "-"
+            lines.append(f"    {marker} {idx}. {bold(s.name)}{badge}")
+            if s.summary:
+                lines.append(f"         {s.summary}")
+            if s.why_for_system:
+                lines.append(f"         System fit: {s.why_for_system}")
+            if s.mandatory and s.mandatory_reason:
+                lines.append(f"         Mandatory:  {yellow(s.mandatory_reason)}")
+            if s.direct_url:
+                lines.append(f"         URL:        {s.direct_url}")
+
+    for w in getattr(plan, "warnings", []) or []:
+        lines.append(f"  {yellow('Note:')} {w}")
+    return "\n".join(lines)

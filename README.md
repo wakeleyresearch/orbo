@@ -1,10 +1,16 @@
-# orbo (v2.1.1)
+# orbo (v2.2.0)
 
-Universal Linux CLI installer, package finder, group/individual & self updater, integrity verifier, rollback/history/bundle manager, optional container builder, and Gemini-powered software advisor, debugger & hook engine.
+Universal Linux CLI installer, package finder, group/individual & self updater, integrity verifier, rollback/history/bundle manager, optional container builder, and Gemini-powered software advisor, debugger, setup architect & hook engine.
 
-Zero required runtime dependencies — built entirely on the Python 3.11+ standard library with interactive terminal UI menus (`orbo config`, `orbo self-install`, `orbo hooks`, `orbo debug -i`, `orbo managers`, `orbo auth`, `orbo containers`, `orbo get`, `orbo ask`).
+Zero required runtime dependencies — built entirely on the Python 3.11+ standard library with interactive terminal UI menus (`orbo setup`, `orbo config`, `orbo self-install`, `orbo hooks`, `orbo debug -i`, `orbo managers`, `orbo auth`, `orbo containers`, `orbo get`, `orbo ask`).
 
 > **Public & clean by default — no secrets or install history are bundled.** All configuration starts from clean defaults (see [`config.example.json`](config.example.json)). API keys, OAuth tokens, logs, and package history are stored strictly locally at runtime under `$XDG_CONFIG_HOME/orbo/` (`chmod 0600`) and `$XDG_STATE_HOME/orbo/`.
+
+## What's New in Orbo v2.2.0
+
+- **Hardware- & inventory-aware `orbo setup` planner:** Probes CPU/RAM/disk, NVIDIA CUDA / AMD ROCm / Intel GPU, desktop session, `libfuse2`, enabled managers, and installed applications across all sources (including `/usr/bin`-backed `apt` tools and `.desktop` entries), asks Gemini for neutral, varied program categories (no strict per-category cap, required stack pairings clustered via `pairing_group`), presents up to 4 interactive pages (`a` select all, `n` select none, `r` refresh, `f` refine argument, `←`/`→` pages, plus empty-selection `refresh` / `refine` / `cancel` follow-up), and resolves isolated Python wheel installs (`python_lib`, e.g., CUDA/ROCm/CPU PyTorch wheels).
+- **Multi-channel `orbo` distribution & upgrades:** Added reproducible `.deb` packaging (`packaging/build_release.py` with `bash`/`zsh`/`fish` completions), static/GPG-signed APT repository generator (`packaging/build_apt_repo.py`), single-file `.pyz` zipapp, wheel/sdist, `debian/` Launchpad PPA source packaging, zero-clone `curl | bash` / `pip` / PEP 668 / `--deb` / `--zipapp` support in [`install.sh`](install.sh), automated GitHub Release + GitHub Pages APT + PyPI Trusted Publishing workflow ([`.github/workflows/release.yml`](.github/workflows/release.yml)), and `.deb`/APT/zipapp/venv-aware `orbo update self`.
+- **Low-parameter local specialist model scaffold (`roob/`):** Added [`roob/`](roob/README.md) with QLoRA SFT + DPO reliability configs, schema/safety validators, dataset builder/distiller, GGUF/Ollama `Modelfile`, evaluator, and standalone Ollama + conditional `gemini-flash-lite-latest` advisor router.
 
 ## What's New in Orbo v2.1.1
 
@@ -61,32 +67,73 @@ For the official `wakeleyresearch/orbo` repository, **Gemini remains the single 
 
 ## Installation
 
-Requires Python 3.11+ (Ubuntu/Debian baseline; adapts to whichever managers are installed).
+Requires Python 3.11+ (zero third-party runtime dependencies).
 
-### From source
+### Zero-clone quick installer (`curl | bash`)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/wakeleyresearch/orbo/main/install.sh | bash
+```
+
+Optional installer modes:
+
+```bash
+# Install native Debian/Ubuntu .deb via apt-get:
+curl -fsSL https://raw.githubusercontent.com/wakeleyresearch/orbo/main/install.sh | bash -s -- --deb
+
+# Install via pip (active venv, --user, or automatic PEP 668 isolated venv):
+curl -fsSL https://raw.githubusercontent.com/wakeleyresearch/orbo/main/install.sh | bash -s -- --method pip
+
+# Install single-file standalone zipapp directly to ~/.local/bin/orbo:
+curl -fsSL https://raw.githubusercontent.com/wakeleyresearch/orbo/main/install.sh | bash -s -- --zipapp
+```
+
+### APT Repository (Ubuntu / Debian)
+
+Once GitHub Pages APT deployment runs from [`.github/workflows/release.yml`](.github/workflows/release.yml), users can add the APT repository and upgrade natively with `apt`:
+
+```bash
+curl -fsSL https://wakeleyresearch.github.io/orbo/apt/setup.sh | sudo sh
+sudo apt-get install -y orbo
+```
+
+*(Or download `orbo_<version>_all.deb` from [GitHub Releases](https://github.com/wakeleyresearch/orbo/releases) and run `sudo apt-get install -y ./orbo_*.deb`.)*
+
+### With `pip`, `uv`, or `pipx`
+
+```bash
+# uv / pipx (recommended for isolated CLI tools):
+uv tool install orbo                  # once PyPI publishing is enabled
+uv tool install git+https://github.com/wakeleyresearch/orbo.git
+pipx install git+https://github.com/wakeleyresearch/orbo.git
+
+# pip (inside an active virtualenv or with --user on non-PEP-668 systems):
+python3 -m pip install --upgrade git+https://github.com/wakeleyresearch/orbo.git
+```
+
+### Single-file zipapp (`orbo.pyz`)
+
+Download `orbo-<version>.pyz` from [GitHub Releases](https://github.com/wakeleyresearch/orbo/releases), verify `SHA256SUMS`, and run directly:
+
+```bash
+chmod +x ./orbo-*.pyz
+mv ./orbo-*.pyz ~/.local/bin/orbo
+```
+
+### From source / local packaging
 
 ```bash
 git clone https://github.com/wakeleyresearch/orbo.git
 cd orbo
 ./install.sh
+
+# Build .deb, .pyz, .whl, .tar.gz, and SHA256SUMS locally:
+python3 packaging/build_release.py --out-dir dist
+# Build static APT repo (and optionally sign with --gpg-key <fpr>):
+python3 packaging/build_apt_repo.py --dist-dir dist --apt-dir dist/apt
 ```
 
-### With `uv` or `pipx`
-
-```bash
-uv tool install git+https://github.com/wakeleyresearch/orbo.git
-# or editable from a local clone:
-uv tool install --editable . --force
-```
-
-### Pre-built wheel
-
-If downloading a release wheel:
-
-```bash
-uv tool install ./orbo-2.1.1-py3-none-any.whl
-# or: pipx install ./orbo-2.1.1-py3-none-any.whl
-```
+Source packaging files for Ubuntu Launchpad PPAs / Debian (`debian/control`, `debian/rules`, `debian/changelog`, `debian/copyright`) are also included under [`debian/`](debian/).
 
 Verify your setup:
 
@@ -240,6 +287,23 @@ orbo ask "fast terminal markdown viewer for Ubuntu"
 orbo ask markdown viewer / lightweight pdf editor / modern git tui
 orbo ask --model gemini-4-hydrogen "lightweight PDF editor with Flatpak or AppImage"
 orbo ask --json "modern replacement for grep"
+```
+
+### Adaptive Gemini Setup (`orbo setup`)
+
+Generate a grouped, system-aware setup plan with Gemini (`orbo setup [profile]`, e.g., `workspace`, `ai tools`, `statistics R/julia`) and install your picks through the interactive route selector:
+
+- **Environment & inventory aware**: probes OS, CPU, RAM, disk, NVIDIA/AMD/Intel GPUs (CUDA/ROCm), desktop vs. headless session, `libfuse2`, enabled package managers, and currently installed software so suggestions target net-new gaps.
+- **Varied & balanced**: varies optional alternatives across runs, omits strict per-category caps so each category can show several strong options, groups required pairings together, and leaves optional choices unchecked by default (`[MANDATORY]` items only appear when strictly required, such as a hardware-matched PyTorch wheel for `ai tools` or `R`/`Julia` for `statistics R/julia`).
+- **Up to 4 interactive pages**: browse across pages (`←`/`→` or `[`/`]`), press `a` to select all net-new items, `n` to select none (opening a follow-up menu to **refresh suggestions**, **refine the setup argument**, or **cancel**), `r` to refresh immediately, or `f` to refine your prompt on the spot.
+- **Scriptable too**: use `--plan-only` to inspect the grouped plan without installing, `--dry-run` to preview routes, or `-y` / `-y --all` for non-interactive installs.
+
+```bash
+orbo setup                          # Interactive profile picker (or custom prompt)
+orbo setup workspace                # Net-new productivity / workspace apps
+orbo setup "ai tools"               # AI tooling + hardware-matched PyTorch wheel
+orbo setup "statistics R/julia"     # Mandatory R/Julia runtimes + stats tools
+orbo setup workspace --plan-only    # Print grouped suggestions without installing
 ```
 
 ### Debug with Gemini & Install Logs (`orbo debug`)

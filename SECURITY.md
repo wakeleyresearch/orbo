@@ -6,7 +6,7 @@ Security fixes are released for the current major line on `main`.
 
 | Version | Supported | Notes |
 | --- | --- | --- |
-| `2.0.x` | Yes | Current release line (`main`, latest tag `v2.0.1`) |
+| `2.0.x` | Yes | Current release line (`main`, latest tag [v2.0.1](https://github.com/wakeleyresearch/orbo/releases/tag/v2.0.1)) |
 | `1.0.x` | No | Legacy baseline branch (`v1.0.0`); upgrade to `2.0.x` |
 | `< 1.0` | No | Superseded pre-release (`v0.1.0`) |
 

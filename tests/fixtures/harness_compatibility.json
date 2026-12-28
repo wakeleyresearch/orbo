@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "corpus": "orbo-harness-compatibility",
+  "description": "Honest compatibility matrix: Gemini is the single built-in default AI provider; external harnesses are not bundled as adapters and can integrate through supported, subcommand-specific --json CLI options.",
+  "default_ai_provider": "gemini",
+  "default_model_prefix": "gemini-",
+  "requires_third_party_runtime_deps": false,
+  "doc": "docs/HARNESS_COMPATIBILITY.md",
+  "surfaces": [
+    {
+      "id": "gemini",
+      "name": "Google Gemini",
+      "adapter_bundled": true,
+      "is_default_provider": true,
+      "cli_compatible": true,
+      "auth_modes": ["api_key", "oauth", "gcloud"],
+      "notes": "Single built-in default AI provider for ask, hooks, custom hooks, and debug."
+    },
+    {
+      "id": "cli-json",
+      "name": "Generic Subprocess / CI CLI",
+      "adapter_bundled": true,
+      "is_default_provider": false,
+      "cli_compatible": true,
+      "flags": ["--json", "--dry-run", "--yes", "--no-prompt", "--no-hooks"],
+      "notes": "Flag support is subcommand-specific; hooks JSON output is supported only for status and create (including aliases)."
+    },
+    {
+      "id": "claude",
+      "name": "Claude",
+      "adapter_bundled": false,
+      "is_default_provider": false,
+      "cli_compatible": true,
+      "notes": "No bundled provider adapter; invoke `orbo <cmd> --json` as a shell tool or fork to extend src/orbo/ai.py."
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "adapter_bundled": false,
+      "is_default_provider": false,
+      "cli_compatible": true,
+      "notes": "No bundled provider adapter; invoke `orbo <cmd> --json` as a shell tool or fork to extend src/orbo/ai.py."
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "adapter_bundled": false,
+      "is_default_provider": false,
+      "cli_compatible": true,
+      "notes": "No bundled provider adapter; invoke `orbo <cmd> --json` as a shell tool or fork to extend src/orbo/ai.py."
+    },
+    {
+      "id": "zed",
+      "name": "Zed",
+      "adapter_bundled": false,
+      "is_default_provider": false,
+      "cli_compatible": true,
+      "notes": "No bundled provider adapter; invoke `orbo <cmd> --json` from terminal tasks/agents or fork to extend src/orbo/ai.py."
+    },
+    {
+      "id": "dmux",
+      "name": "dmux",
+      "adapter_bundled": false,
+      "is_default_provider": false,
+      "cli_compatible": true,
+      "notes": "No bundled provider adapter; run `orbo <cmd> --json` inside terminal panes/sessions or fork to extend src/orbo/ai.py."
+    }
+  ]
+}

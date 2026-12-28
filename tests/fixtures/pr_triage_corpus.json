@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "corpus": "orbo-pr-triage-reference",
+  "description": "Reference PR/review-queue classifications tailored to orbo's ruleset, zero-runtime-deps policy, and Gemini-single-default policy.",
+  "cases": [
+    {
+      "id": "stale-dependabot-minor-group",
+      "scenario": "Dependabot grouped minor/patch PR is behind main with passing earlier checks.",
+      "signals": ["author=dependabot[bot]", "behind_main=true", "runtime_deps_added=false"],
+      "expected_action": "salvage",
+      "rationale": "Trigger @dependabot rebase to satisfy strict status checks, then merge once Analyze (python), Analyze (actions), and Tests pass."
+    },
+    {
+      "id": "unsigned-contributor-pr",
+      "scenario": "Bug-fix PR passes all CI checks and fixes a real issue, but commits are unsigned.",
+      "signals": ["tests_passed=true", "signed_commits=false", "diff_clean=true"],
+      "expected_action": "needs_changes",
+      "rationale": "Ask contributor to sign commits (SSH/GPG) or squash-merge via GitHub's signed merge button so main satisfies required_signatures."
+    },
+    {
+      "id": "pr-adds-mandatory-runtime-dep",
+      "scenario": "Feature PR adds requests and rich to [project].dependencies.",
+      "signals": ["runtime_deps_added=true", "stdlib_possible=true"],
+      "expected_action": "needs_changes",
+      "rationale": "orbo intentionally ships zero required runtime dependencies (Python 3.11+ stdlib only)."
+    },
+    {
+      "id": "pr-replaces-default-ai-provider",
+      "scenario": "PR replaces Gemini with a different default LLM provider or adds multiple bundled agent SDKs.",
+      "signals": ["changes_default_provider=true", "adds_non_gemini_default=true"],
+      "expected_action": "close",
+      "rationale": "Per README.md, Gemini remains the single default AI provider in wakeleyresearch/orbo; invite the contributor to maintain alternative agent support in a fork."
+    },
+    {
+      "id": "valid-security-fix-with-regression-test",
+      "scenario": "Signed PR fixes a path-traversal edge case in safe_extract_tar and includes a passing unittest.",
+      "signals": ["signed_commits=true", "tests_passed=true", "codeql_passed=true", "threads_resolved=true"],
+      "expected_action": "approve",
+      "rationale": "Meets all repository security, testing, signature, and review-thread policies."
+    },
+    {
+      "id": "closed-pr-reopened-with-fix",
+      "scenario": "Previously closed PR that failed due to missing test isolation is reopened with isolated TemporaryDirectory env vars and green checks.",
+      "signals": ["previously_closed=true", "issue_fixed=true", "tests_passed=true"],
+      "expected_action": "reopen",
+      "rationale": "Re-evaluate on fresh CI run after root cause (test isolation) is resolved."
+    }
+  ]
+}

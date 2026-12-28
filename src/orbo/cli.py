@@ -4,93 +4,61 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import getpass
-import json
 import re
 import sys
 from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .ai import (
-    ask_gemini,
-    auth_status_summary,
-    clear_auth,
-    debug_with_gemini,
-    run_oauth_login,
-    save_api_key,
-    split_ask_queries,
+from .ai import ask_gemini, split_ask_queries
+from .cli_commands import dispatch_custom_hooks as _dispatch_custom_hooks, load_runtime as _load_runtime
+from .cli_commands.manage import (
+    cmd_auth as _cmd_auth,
+    cmd_config as _cmd_config,
+    cmd_containers as _cmd_containers,
+    cmd_hooks as _cmd_hooks,
+    cmd_list as _cmd_list,
+    cmd_managers as _cmd_managers,
+    cmd_self_install as _cmd_self_install,
 )
-from .config import (
-    AppPaths,
-    Config,
-    DEFAULT_GEMINI_MODEL,
-    HOOK_SPECS,
-    default_hooks_dict,
-    get_paths,
-    load_config,
-    parse_bool_value,
-    save_config,
+from .cli_commands.system import (
+    cmd_completions as _cmd_completions,
+    cmd_debug as _cmd_debug,
+    cmd_doctor as _cmd_doctor,
+    cmd_export as _cmd_export,
+    cmd_history as _cmd_history,
+    cmd_import as _cmd_import,
+    cmd_info as _cmd_info,
+    cmd_path as _cmd_path,
+    cmd_remove as _cmd_remove,
+    cmd_rollback as _cmd_rollback,
 )
-from .containers import (
-    build_or_apply_container,
-    detect_container_artifact,
-    probe_container_environment,
-)
+from .config import AppPaths, Config, DEFAULT_GEMINI_MODEL
 from .detect import detect_local_file
 from .hooks import (
     apply_repair_actions,
     build_install_target_summary,
-    gather_system_packages,
-    generate_custom_hook_with_gemini,
     record_to_system_package,
-    run_custom_hooks_for_event,
     run_hook_get_auto_select,
     run_hook_package_audit,
     run_hook_warn_untrusted,
 )
-from .installers import install_route, install_target, remove_tracked_install
+from .installers import install_route, install_target
 from .interactive import (
     extract_install_target_from_rec,
     pick_ask_recommendations,
     pick_installs,
     pick_package_match,
     pick_repairs,
-    run_interactive_auth_setup,
-    run_interactive_config,
-    run_interactive_container_settings,
-    run_interactive_debug_menu,
-    run_interactive_hooks_settings,
-    run_interactive_managers_install,
-    run_interactive_managers_select,
-    run_interactive_self_install,
 )
 from .integrity import verify_all
-from .managers import (
-    MANAGER_SPECS,
-    execute_self_install,
-    get_manager_status,
-    get_self_install_overview,
-    install_manager,
-    list_managers,
-    resolve_manager_alias,
-)
 from .output import (
     bold,
     format_ask_result,
-    format_custom_hook_draft,
-    format_custom_hook_results,
-    format_debug_result,
-    format_hooks_status,
-    format_install_list,
     format_install_result,
-    format_managers,
     format_package_audit,
     format_package_matches,
     format_repair_outcomes,
-    format_retained_logs,
-    format_self_install_results,
-    format_system_package_list,
     format_trust_check,
     format_update_results,
     format_verification_report,
@@ -101,20 +69,9 @@ from .output import (
     red,
     yellow,
 )
-from .pathmgr import (
-    ensure_bin_dir_in_path,
-    ensure_path_entries,
-    is_in_path,
-    shell_env_for_manager,
-)
-from .progress import (
-    InstallSession,
-    clear_retained_logs,
-    latest_debug_log_path,
-    list_retained_logs,
-    read_log_tail,
-)
+from .progress import InstallSession, clear_active_inline
 from .registry import Registry
+from .catalog import is_known_multiword_package
 from .search import search_packages
 from .tui import is_interactive, prompt_confirm_choice
 from .updater import resolve_update_target, self_update_orbo, update_installs
@@ -147,45 +104,101 @@ SUBCOMMANDS = {
     "ensure-path",
     "doctor",
     "debug",
+    "history",
+    "rollback",
+    "export",
+    "import",
+    "completions",
 }
+
+
+_LOCAL_FILE_EXTS: tuple[str, ...] = (
+    ".appimage", ".deb", ".rpm", ".flatpak", ".flatpakbundle", ".flatpakref", ".snap",
+    ".whl", ".pyz", ".tar", ".gz", ".tgz", ".xz", ".txz", ".bz2", ".tbz2", ".zst",
+    ".zip", ".7z", ".sh", ".exe", ".msi", ".dmg", ".pkg", ".apk", ".pdf", ".png",
+    ".jpg", ".jpeg", ".mp4", ".txt", ".json", ".yaml", ".yml", ".toml", ".dockerfile",
+)
+
+
+def _looks_like_bare_package_name(target: str) -> bool:
+    """Return True if `target` looks like a package name rather than a URL or local path."""
+    raw = target.strip()
+    if not raw or "://" in raw:
+        return False
+    if raw.startswith((".", "~", "/")) or "/" in raw or "\\" in raw:
+        return False
+    if Path(raw).expanduser().exists():
+        return False
+    low = raw.lower()
+    if any(low.endswith(ext) for ext in _LOCAL_FILE_EXTS):
+        return False
+    if low in {"dockerfile", "containerfile", "compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"}:
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9@][A-Za-z0-9._+@ -]{0,80}", raw))
 
 
 def split_get_queries(tokens: list[str]) -> list[str]:
     """Parse `orbo get` arguments into one or more distinct package queries.
 
-    Each whitespace-separated CLI arg is treated as a separate program
-    (`orbo get ripgrep bat fd`), while quoted multi-word names (`orbo get "visual studio code"`)
-    and scoped npm packages (`@scope/cli`) remain intact.
+    - Explicit delimiters (`/`, `//`, `,`, `;`) split queries while keeping multi-word
+      phrases inside each group intact (e.g., `orbo get google chrome / ripgrep`).
+    - Quoted multi-word args stay intact (e.g., `orbo get "visual studio code" ripgrep`).
+    - Unquoted known multi-word apps (e.g., `orbo get google chrome`) stay as one query,
+      while separate bare package names (e.g., `orbo get ripgrep bat fd`) stay multi-get.
     """
     sep_tokens = {"/", "//", ",", ";"}
-    queries: list[str] = []
-    spaced_slash_re = re.compile(r"\s+(?://|/)\s+")
-    for raw in tokens:
-        tok = raw.strip()
-        if not tok or tok in sep_tokens:
-            continue
-        for chunk in spaced_slash_re.split(tok):
-            for part in chunk.split(","):
-                cleaned = part.strip(" ;").strip()
-                if cleaned:
-                    queries.append(cleaned)
-    return queries
-
-
-def _load_runtime(
-    *,
-    bin_dir_override: str | None = None,
-    apps_dir_override: str | None = None,
-) -> tuple[AppPaths, Config, Registry]:
-    base_paths = get_paths()
-    config = load_config(base_paths)
-    paths = get_paths(
-        bin_dir_override=bin_dir_override or config.bin_dir,
-        apps_dir_override=apps_dir_override or config.apps_dir,
+    has_explicit_delim = any(
+        (t.strip() in sep_tokens)
+        or ("," in t)
+        or (";" in t)
+        or bool(re.search(r"\s+(?://|/)\s+", t))
+        for t in tokens
     )
-    paths.ensure_dirs()
-    registry = Registry(paths.db_file)
-    return paths, config, registry
+    if has_explicit_delim:
+        spaced_re = re.compile(r"\s+(?://|/)\s+")
+        groups: list[list[str]] = []
+        current: list[str] = []
+        for raw in tokens:
+            tok = raw.strip()
+            if not tok:
+                continue
+            if tok in sep_tokens:
+                if current:
+                    groups.append(current)
+                    current = []
+                continue
+            if tok.endswith((",", ";")):
+                cleaned_tok = tok.rstrip(",;").strip()
+                if cleaned_tok:
+                    current.append(cleaned_tok)
+                if current:
+                    groups.append(current)
+                    current = []
+                continue
+            current.append(tok)
+        if current:
+            groups.append(current)
+
+        queries: list[str] = []
+        for grp in groups:
+            joined = " ".join(grp).strip()
+            if not joined:
+                continue
+            for chunk in spaced_re.split(joined):
+                for part in re.split(r"[,;]+", chunk):
+                    cleaned = part.strip()
+                    if cleaned:
+                        queries.append(cleaned)
+        return queries
+
+    cleaned_tokens = [t.strip() for t in tokens if t and t.strip()]
+    if not cleaned_tokens:
+        return []
+    if len(cleaned_tokens) > 1 and all(" " not in t for t in cleaned_tokens):
+        joined = " ".join(cleaned_tokens)
+        if is_known_multiword_package(joined):
+            return [joined]
+    return cleaned_tokens
 
 
 def _add_install_flags(parser: argparse.ArgumentParser) -> None:
@@ -226,6 +239,7 @@ def _run_trust_guard(
     """Run `warn_untrusted` hook if enabled. Returns `(should_continue, TrustCheckResult | None)`."""
     trust = run_hook_warn_untrusted(target_summary, paths, config)
     if not json_mode and not suppress_output:
+        clear_active_inline()
         print(format_trust_check(trust))
     if not trust.ok or trust.trust_level == "trusted" or dry_run:
         return True, trust
@@ -257,81 +271,6 @@ def _run_trust_guard(
     return False, trust
 
 
-def _dispatch_custom_hooks(
-    event: str,
-    context: dict[str, Any],
-    paths: AppPaths,
-    config: Config,
-    *,
-    dry_run: bool,
-    offline: bool,
-    assume_yes: bool,
-    json_mode: bool,
-    suppress_output: bool = False,
-) -> tuple[bool, list[Any]]:
-    """Run enabled custom hooks for `event` and enforce warn/confirm/block policies."""
-    results = run_custom_hooks_for_event(
-        event,
-        context,
-        paths,
-        config,
-        dry_run=dry_run,
-        offline=offline,
-    )
-    if not results:
-        return True, []
-
-    if not json_mode and not suppress_output:
-        print(format_custom_hook_results(results))
-
-    if dry_run or not event.startswith("pre_"):
-        return True, results
-
-    for res in results:
-        if res.status == "block":
-            if not suppress_output:
-                if json_mode:
-                    print_json({
-                        "ok": False,
-                        "blocked_by_custom_hook": res.hook_id,
-                        "custom_hooks": [r.to_dict() for r in results],
-                        "reason": res.message,
-                        "suggestion": f"Review custom hook '{res.hook_id}' (`orbo hooks`), or pass `--no-hooks` to skip hooks for this run.",
-                    })
-                else:
-                    print(f"{red('[BLOCKED]')} Custom hook '{res.hook_id}' blocked '{event}': {res.message}")
-                    print("  Suggestion: Inspect or disable the hook via `orbo hooks`, or pass `--no-hooks`.")
-            return False, results
-
-        if res.status == "confirm":
-            if is_interactive() and not json_mode and not suppress_output:
-                ok = prompt_confirm_choice(
-                    f"Custom hook '{res.hook_id}' requests confirmation before proceeding. Continue?",
-                    default=False,
-                    details=res.message,
-                )
-                if not ok:
-                    print("Cancelled.")
-                    return False, results
-            elif not assume_yes:
-                if not suppress_output:
-                    if json_mode:
-                        print_json({
-                            "ok": False,
-                            "needs_confirmation": True,
-                            "blocked_by_custom_hook": res.hook_id,
-                            "custom_hooks": [r.to_dict() for r in results],
-                            "reason": res.message,
-                            "suggestion": "Re-run with `--yes` / `--no-prompt` or `--no-hooks`.",
-                        })
-                    else:
-                        print(f"{yellow('[CONFIRM]')} Custom hook '{res.hook_id}' requires confirmation: {res.message}")
-                        print("  Suggestion: Re-run interactively, or pass `--yes` / `--no-hooks`.")
-                return False, results
-
-    return True, results
-
-
 def _cmd_install(args: argparse.Namespace) -> int:
     paths, config, registry = _load_runtime(bin_dir_override=args.bin_dir, apps_dir_override=args.apps_dir)
     if args.allow_http:
@@ -350,6 +289,30 @@ def _cmd_install(args: argparse.Namespace) -> int:
         print(f"{red('[FAILED]')} No installation target provided.")
         return 1
 
+    # Route bare package names (e.g., `orbo install google-chrome` or `orbo install google chrome`)
+    # straight through package search/get instead of failing with "Path does not exist".
+    if all(_looks_like_bare_package_name(t) for t in targets):
+        get_ns = argparse.Namespace(
+            pkg=targets,
+            name=args.name,
+            prefer=args.prefer,
+            select=False,
+            yes=args.no_prompt,
+            limit=8,
+            dry_run=args.dry_run,
+            offline=args.offline,
+            allow_scripts=args.allow_scripts,
+            allow_http=args.allow_http,
+            no_sudo=args.no_sudo,
+            no_auto_update=args.no_auto_update,
+            no_hooks=args.no_hooks,
+            allow_untrusted=args.allow_untrusted,
+            bin_dir=args.bin_dir,
+            apps_dir=args.apps_dir,
+            json=args.json,
+        )
+        return _cmd_get(get_ns)
+
     tie_cb = prompt_tie_choice if (sys.stdin.isatty() and not args.no_prompt and not args.json) else None
     confirm_cb = prompt_confirm if (sys.stdin.isatty() and not args.no_prompt and not args.json) else None
 
@@ -363,6 +326,9 @@ def _cmd_install(args: argparse.Namespace) -> int:
         )
 
     multi = len(targets) > 1
+    if multi and args.name:
+        sys.stderr.write("[orbo] Warning: --name is ignored when installing multiple targets.\n")
+        sys.stderr.flush()
     results_payload: list[dict[str, Any]] = []
     all_ok = True
     session_label = targets[0] if not multi else f"{len(targets)} targets ({', '.join(targets[:3])})"
@@ -507,43 +473,70 @@ def _cmd_install(args: argparse.Namespace) -> int:
     return 0 if all_ok else 1
 
 
-def _cmd_get_multi(
+def _run_get_selection_and_install(
     queries: list[str],
     args: argparse.Namespace,
     paths: AppPaths,
     config: Config,
     registry: Registry,
 ) -> int:
-    """Multi-package `orbo get program1 program2 ...` with per-program pages (unless Gemini auto-select is ON)."""
+    """Unified single- and multi-package `orbo get` search, selection, hooks, and install flow."""
+    multi = len(queries) > 1
     total_q = len(queries)
-    if not args.json:
-        sys.stderr.write(f"[orbo] Searching {total_q} packages in parallel: {', '.join(queries)}…\n")
+    if multi and args.name:
+        sys.stderr.write("[orbo] Warning: --name is ignored when installing multiple packages.\n")
         sys.stderr.flush()
 
-    search_results: dict[int, tuple[str, list[Any], list[str]]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, total_q)) as pool:
-        fut_map = {
-            pool.submit(
-                search_packages,
-                q,
-                config,
-                prefer=args.prefer,
-                offline=args.offline,
-                limit=args.limit,
-            ): (idx, q)
-            for idx, q in enumerate(queries)
-        }
-        for fut in concurrent.futures.as_completed(fut_map):
-            idx, q = fut_map[fut]
-            try:
-                m, w = fut.result()
-            except Exception as exc:
-                m, w = [], [f"Search failed for '{q}': {exc}"]
-            search_results[idx] = (q, m, w)
+    if multi:
+        if not args.json:
+            sys.stderr.write(f"[orbo] Searching {total_q} packages in parallel: {', '.join(queries)}…\n")
+            sys.stderr.flush()
+        search_results: dict[int, tuple[str, list[Any], list[str]]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, total_q)) as pool:
+            fut_map = {
+                pool.submit(
+                    search_packages,
+                    q,
+                    config,
+                    prefer=args.prefer,
+                    offline=args.offline,
+                    limit=args.limit,
+                ): (idx, q)
+                for idx, q in enumerate(queries)
+            }
+            for fut in concurrent.futures.as_completed(fut_map):
+                idx, q = fut_map[fut]
+                try:
+                    m, w = fut.result()
+                except Exception as exc:
+                    m, w = [], [f"Search failed for '{q}': {exc}"]
+                search_results[idx] = (q, m, w)
+        ordered_searches = [search_results[i] for i in range(total_q)]
+    else:
+        q = queries[0]
+        m, w = search_packages(
+            q,
+            config,
+            prefer=args.prefer,
+            offline=args.offline,
+            limit=args.limit,
+        )
+        if not m:
+            if args.json:
+                print_json({
+                    "ok": False,
+                    "query": q,
+                    "matches": [],
+                    "warnings": w,
+                    "reason": f"No matching packages found for '{q}'.",
+                    "suggestion": f'Check spelling, enable more managers (`orbo managers list`), or run `orbo ask "{q}"`.',
+                })
+            else:
+                print(format_package_matches(q, [], w))
+            return 1
+        ordered_searches = [(q, m, w)]
 
-    ordered_searches = [search_results[i] for i in range(total_q)]
-
-    # Phase 2: Selection per program (Gemini auto-select when enabled, else own selection page per program)
+    # Phase 2: Selection per query (Gemini auto-select when enabled, else interactive page/confirm)
     plan: list[dict[str, Any]] = []
     needs_confirm_queries: list[dict[str, Any]] = []
 
@@ -567,23 +560,28 @@ def _cmd_get_multi(
         chosen = matches[0]
         if config.hook_enabled("get_auto_select") and not args.no_hooks and not args.offline:
             auto_sel_result = run_hook_get_auto_select(q, matches, paths, config)
+            prefix = f"{idx}/{total_q} " if multi else ""
             if auto_sel_result.ok and auto_sel_result.selected_index is not None:
                 chosen = matches[auto_sel_result.selected_index]
                 if not args.json:
                     off_tag = "official" if auto_sel_result.official else "unofficial"
+                    verb = f"'{q}' ->" if multi else "selected:"
                     print(
-                        f"{green(f'[{idx}/{total_q} HOOK:get_auto_select]')} ({auto_sel_result.model}, {off_tag}, "
-                        f"confidence={auto_sel_result.confidence}) '{q}' -> {bold(chosen.route.label)}"
+                        f"{green(f'[{prefix}HOOK:get_auto_select]')} ({auto_sel_result.model}, {off_tag}, "
+                        f"confidence={auto_sel_result.confidence}) {verb} {bold(chosen.route.label)}"
                     )
                     if auto_sel_result.reason:
                         print(f"  Reason: {auto_sel_result.reason}")
+                    if not multi:
+                        for w in auto_sel_result.warnings:
+                            print(f"  {yellow('Note:')} {w}")
                 if auto_sel_result.confidence in {"high", "medium"} and auto_sel_result.official:
                     auto_selected = True
             elif not args.json:
                 if auto_sel_result.error:
-                    print(f"{yellow(f'[{idx}/{total_q} HOOK:WARN]')} Gemini Lite get_auto_select skipped for '{q}': {auto_sel_result.error}")
+                    print(f"{yellow(f'[{prefix}HOOK:WARN]')} Gemini Lite get_auto_select skipped{' for ' + repr(q) if multi else ''}: {auto_sel_result.error}")
                 else:
-                    print(f"{yellow(f'[{idx}/{total_q} HOOK:get_auto_select]')} No clearly official candidate auto-selected for '{q}': {auto_sel_result.reason}")
+                    print(f"{yellow(f'[{prefix}HOOK:get_auto_select]')} No clearly official candidate auto-selected{' for ' + repr(q) if multi else ''}: {auto_sel_result.reason}")
 
         if args.dry_run or args.yes or (auto_selected and not args.select):
             plan.append({
@@ -595,27 +593,36 @@ def _cmd_get_multi(
                 "auto_sel": auto_sel_result,
             })
         elif is_interactive() and not args.json:
-            print(bold(f"\n=== [{idx}/{total_q}] Package options for '{q}' ==="))
+            if multi:
+                print(bold(f"\n=== [{idx}/{total_q}] Package options for '{q}' ==="))
             print(format_package_matches(q, matches, warnings))
             print()
             if len(matches) == 1 and not args.select:
                 ver = f" ({chosen.route.version})" if chosen.route.version else ""
                 sudo_note = " [requires sudo]" if chosen.route.requires_sudo else ""
                 details = chosen.description or (chosen.source_url or chosen.route.target)
-                confirmed = prompt_confirm_choice(
-                    f"[{idx}/{total_q}] Install {chosen.route.label}{ver}{sudo_note}?",
-                    default=True,
-                    details=details,
+                prompt_text = (
+                    f"[{idx}/{total_q}] Install {chosen.route.label}{ver}{sudo_note}?"
+                    if multi
+                    else f"Install {chosen.route.label}{ver}{sudo_note}?"
                 )
-                if not confirmed:
-                    print(f"Skipped '{q}'.")
+                if not prompt_confirm_choice(prompt_text, default=True, details=details):
+                    print(f"Skipped '{q}'." if multi else "Cancelled.")
+                    if not multi:
+                        return 0
                     plan.append({"query": q, "status": "skipped", "ok": True, "matches": matches, "warnings": warnings})
                     continue
                 picked = chosen
             else:
-                picked = pick_package_match(matches, q, page_label=f"[{idx}/{total_q}]", allow_skip=True)
+                picked = (
+                    pick_package_match(matches, q, page_label=f"[{idx}/{total_q}]", allow_skip=True)
+                    if multi
+                    else pick_package_match(matches, q)
+                )
                 if picked is None:
-                    print(f"Skipped '{q}'.")
+                    print(f"Skipped '{q}'." if multi else "Cancelled.")
+                    if not multi:
+                        return 0
                     plan.append({"query": q, "status": "skipped", "ok": True, "matches": matches, "warnings": warnings})
                     continue
             plan.append({
@@ -632,9 +639,35 @@ def _cmd_get_multi(
                 "best_match": chosen.to_dict(),
                 "matches": [m.to_dict() for m in matches],
                 "warnings": warnings,
+                "raw_matches": matches,
+                "raw_chosen": chosen,
             })
 
     if needs_confirm_queries:
+        if not multi:
+            nc = needs_confirm_queries[0]
+            nc_matches = nc["raw_matches"]
+            nc_chosen = nc["raw_chosen"]
+            pref_flag = f" --prefer {nc_chosen.route.manager}" if len(nc_matches) > 1 else ""
+            suggestion = f"Confirm by re-running: `orbo get {nc['query']}{pref_flag} --yes`"
+            if args.json:
+                print_json({
+                    "ok": False,
+                    "needs_confirmation": True,
+                    "query": nc["query"],
+                    "best_match": nc["best_match"],
+                    "matches": nc["matches"],
+                    "warnings": nc["warnings"],
+                    "reason": "Confirmation required before installing package matched by `orbo get`.",
+                    "suggestion": suggestion,
+                })
+            else:
+                print(format_package_matches(nc["query"], nc_matches, nc["warnings"]))
+                print()
+                print(f"{yellow('[CONFIRM]')} Refusing to install without confirmation in non-interactive mode.")
+                print(f"  Suggestion: {suggestion}")
+            return 1
+
         cmd_hint = f"orbo get {' '.join(queries)} --yes"
         if args.json:
             print_json({
@@ -642,7 +675,10 @@ def _cmd_get_multi(
                 "multi": True,
                 "needs_confirmation": True,
                 "queries": queries,
-                "pending": needs_confirm_queries,
+                "pending": [
+                    {k: v for k, v in item.items() if not k.startswith("raw_")}
+                    for item in needs_confirm_queries
+                ],
                 "reason": "Confirmation required before installing multiple packages in non-interactive mode.",
                 "suggestion": f"Confirm by re-running: `{cmd_hint}` (or enable `get_auto_select` hook).",
             })
@@ -655,7 +691,7 @@ def _cmd_get_multi(
             print(f"  Suggestion: {cmd_hint}")
         return 1
 
-    # Phase 3: Execute all selected installs inside a unified InstallSession (progress + ETA + log)
+    # Phase 3: Execute selected installs (single dry-run skips InstallSession to keep output crisp)
     to_install = [item for item in plan if item["status"] == "selected"]
     final_results: list[dict[str, Any]] = []
     all_ok = True
@@ -682,173 +718,206 @@ def _cmd_get_multi(
             print(bold(f"\nMulti-get summary ({total_q} requested): ") + f"0 ok, {yellow(str(skip_cnt))} skipped, {red(str(fail_cnt))} failed")
         return 0 if all_ok else 1
 
-    with InstallSession(
-        action="get",
-        label=", ".join(queries),
-        paths=paths,
-        config=config,
-        total_items=max(1, len(to_install)),
-        json_mode=args.json,
-        dry_run=args.dry_run,
-    ) as session:
-        install_idx = 0
-        for item in plan:
-            q = item["query"]
-            if item["status"] == "not_found":
+    def _execute_item(item: dict[str, Any], install_idx: int, session: InstallSession | None) -> int | None:
+        nonlocal all_ok
+        q = item["query"]
+        chosen = item["chosen"]
+        matches = item["matches"]
+        warnings = item["warnings"]
+        auto_sel_result = item["auto_sel"]
+
+        if session is not None:
+            session.start_item(install_idx, len(to_install), f"{q} ({chosen.route.manager})")
+
+        trust_res = None
+        get_summary = build_install_target_summary(
+            chosen.route.target,
+            route=chosen.route,
+            source_url=chosen.source_url,
+            description=chosen.description,
+            verified=chosen.verified,
+        )
+        get_summary["query"] = q
+        if config.hook_enabled("warn_untrusted") and not args.no_hooks and not args.offline:
+            proceed, trust_res = _run_trust_guard(
+                get_summary,
+                paths,
+                config,
+                dry_run=args.dry_run,
+                assume_yes=args.yes,
+                allow_untrusted=args.allow_untrusted,
+                json_mode=args.json,
+                suppress_output=(args.json and multi),
+            )
+            if not proceed and not args.dry_run:
                 all_ok = False
+                if session is not None:
+                    session.finish_item(q, ok=False, summary="blocked by trust guard")
+                if not multi:
+                    return 1
                 final_results.append({
                     "ok": False,
                     "query": q,
-                    "status": "not_found",
-                    "reason": item["reason"],
-                    "warnings": item["warnings"],
+                    "selected": chosen.to_dict(),
+                    "blocked_by_hook": "warn_untrusted",
+                    "hook_trust_check": trust_res.to_dict() if trust_res else None,
                 })
-                continue
-            if item["status"] == "skipped":
-                final_results.append({
-                    "ok": True,
-                    "query": q,
-                    "status": "skipped",
-                })
-                continue
+                return None
 
-            install_idx += 1
-            chosen = item["chosen"]
-            matches = item["matches"]
-            warnings = item["warnings"]
-            auto_sel_result = item["auto_sel"]
-            session.start_item(install_idx, len(to_install), f"{q} ({chosen.route.manager})")
-
-            trust_res = None
-            get_summary = build_install_target_summary(
-                chosen.route.target,
-                route=chosen.route,
-                source_url=chosen.source_url,
-                description=chosen.description,
-                verified=chosen.verified,
-            )
-            get_summary["query"] = q
-            if config.hook_enabled("warn_untrusted") and not args.no_hooks and not args.offline:
-                proceed, trust_res = _run_trust_guard(
-                    get_summary,
-                    paths,
-                    config,
-                    dry_run=args.dry_run,
-                    assume_yes=args.yes,
-                    allow_untrusted=args.allow_untrusted,
-                    json_mode=args.json,
-                    suppress_output=args.json,
-                )
-                if not proceed and not args.dry_run:
-                    all_ok = False
-                    session.finish_item(q, ok=False, summary="blocked by trust guard")
-                    final_results.append({
-                        "ok": False,
-                        "query": q,
-                        "selected": chosen.to_dict(),
-                        "blocked_by_hook": "warn_untrusted",
-                        "hook_trust_check": trust_res.to_dict() if trust_res else None,
-                    })
-                    continue
-
-            custom_pre: list[Any] = []
-            if not args.no_hooks and not args.dry_run:
-                proceed_c, custom_pre = _dispatch_custom_hooks(
-                    "pre_get",
-                    get_summary,
-                    paths,
-                    config,
-                    dry_run=False,
-                    offline=args.offline,
-                    assume_yes=args.yes,
-                    json_mode=args.json,
-                    suppress_output=args.json,
-                )
-                if not proceed_c:
-                    all_ok = False
-                    session.finish_item(q, ok=False, summary="blocked by pre_get hook")
-                    final_results.append({
-                        "ok": False,
-                        "query": q,
-                        "selected": chosen.to_dict(),
-                        "blocked_by_custom_hook": True,
-                        "custom_hooks": [r.to_dict() for r in custom_pre],
-                    })
-                    continue
-
-            confirm_cb = prompt_confirm if (is_interactive() and not args.yes and not args.json and not args.dry_run) else None
-            inst_res = install_route(
-                chosen.route,
+        custom_pre: list[Any] = []
+        if not args.no_hooks and not args.dry_run:
+            proceed_c, custom_pre = _dispatch_custom_hooks(
+                "pre_get",
+                get_summary,
                 paths,
                 config,
-                registry,
-                source_url=chosen.source_url,
-                name_override=None,
-                dry_run=args.dry_run,
-                allow_scripts=args.allow_scripts,
-                no_sudo=args.no_sudo,
-                no_auto_update=args.no_auto_update,
+                dry_run=False,
                 offline=args.offline,
-                confirm_prompter=confirm_cb,
-                candidates=[m.route for m in matches],
-                warnings=warnings,
+                assume_yes=args.yes,
+                json_mode=args.json,
+                suppress_output=(args.json and multi),
             )
-            session.finish_item(q, ok=inst_res.ok, summary=inst_res.message if inst_res.ok else (inst_res.reason or "failed"))
-            if not inst_res.ok:
+            if not proceed_c:
                 all_ok = False
+                if session is not None:
+                    session.finish_item(q, ok=False, summary="blocked by pre_get hook")
+                if not multi:
+                    return 1
+                final_results.append({
+                    "ok": False,
+                    "query": q,
+                    "selected": chosen.to_dict(),
+                    "blocked_by_custom_hook": True,
+                    "custom_hooks": [r.to_dict() for r in custom_pre],
+                })
+                return None
 
-            custom_post: list[Any] = []
-            if not args.no_hooks and not args.dry_run:
-                _, custom_post = _dispatch_custom_hooks(
-                    "post_get",
-                    {
-                        "query": q,
-                        "target": chosen.route.target,
-                        "name": inst_res.name,
-                        "manager": inst_res.manager,
-                        "version": inst_res.version,
-                        "ok": inst_res.ok,
-                        "install_path": inst_res.install_path,
-                        "bin_paths": inst_res.bin_paths,
-                        "message": inst_res.message,
-                        "reason": inst_res.reason,
-                    },
-                    paths,
-                    config,
-                    dry_run=False,
-                    offline=args.offline,
-                    assume_yes=args.yes,
-                    json_mode=args.json,
-                )
+        confirm_cb = prompt_confirm if (is_interactive() and not args.yes and not args.json and not args.dry_run) else None
+        inst_res = install_route(
+            chosen.route,
+            paths,
+            config,
+            registry,
+            source_url=chosen.source_url,
+            name_override=(None if multi else args.name),
+            dry_run=args.dry_run,
+            allow_scripts=args.allow_scripts,
+            no_sudo=args.no_sudo,
+            no_auto_update=args.no_auto_update,
+            offline=args.offline,
+            confirm_prompter=confirm_cb,
+            candidates=[m.route for m in matches],
+            warnings=warnings,
+        )
+        if session is not None:
+            session.finish_item(q, ok=inst_res.ok, summary=inst_res.message if inst_res.ok else (inst_res.reason or "failed"))
+        if not inst_res.ok:
+            all_ok = False
 
-            entry: dict[str, Any] = {
-                "ok": inst_res.ok,
-                "query": q,
-                "dry_run": args.dry_run,
-                "selected": chosen.to_dict(),
-                "matches": [m.to_dict() for m in matches],
-                "result": inst_res.to_dict(),
-            }
-            if auto_sel_result is not None:
-                entry["hook_auto_select"] = auto_sel_result.to_dict()
-            if trust_res is not None:
-                entry["hook_trust_check"] = trust_res.to_dict()
-            if custom_pre or custom_post:
-                entry["custom_hooks"] = [r.to_dict() for r in (*custom_pre, *custom_post)]
-            final_results.append(entry)
+        custom_post: list[Any] = []
+        if not args.no_hooks and not args.dry_run:
+            _, custom_post = _dispatch_custom_hooks(
+                "post_get",
+                {
+                    "query": q,
+                    "target": chosen.route.target,
+                    "name": inst_res.name,
+                    "manager": inst_res.manager,
+                    "version": inst_res.version,
+                    "ok": inst_res.ok,
+                    "install_path": inst_res.install_path,
+                    "bin_paths": inst_res.bin_paths,
+                    "message": inst_res.message,
+                    "reason": inst_res.reason,
+                },
+                paths,
+                config,
+                dry_run=False,
+                offline=args.offline,
+                assume_yes=args.yes,
+                json_mode=args.json,
+            )
 
-            if not args.json:
+        entry: dict[str, Any] = {
+            "ok": inst_res.ok,
+            "query": q,
+            "selected": chosen.to_dict(),
+            "matches": [m.to_dict() for m in matches],
+            "result": inst_res.to_dict(),
+        }
+        if args.dry_run or multi:
+            entry["dry_run"] = args.dry_run
+        if not multi and args.dry_run:
+            entry["warnings"] = warnings
+        if auto_sel_result is not None:
+            entry["hook_auto_select"] = auto_sel_result.to_dict()
+        if trust_res is not None:
+            entry["hook_trust_check"] = trust_res.to_dict()
+        if custom_pre or custom_post:
+            entry["custom_hooks"] = [r.to_dict() for r in (*custom_pre, *custom_post)]
+        final_results.append(entry)
+
+        if not args.json:
+            clear_active_inline()
+            if multi:
                 print(bold(f"\n[{install_idx}/{len(to_install)}] {q}:"))
-                print(format_install_result(inst_res))
+            elif args.dry_run:
+                print(format_package_matches(q, matches, warnings))
+                print()
+            print(format_install_result(inst_res))
+            if not multi and not inst_res.ok and not args.dry_run:
+                print("  Tip: Run `orbo debug` to diagnose this failure with Gemini (or `orbo debug --show` to inspect the log).")
+        return None
 
-        ok_cnt = sum(1 for r in final_results if r.get("ok") and r.get("status") != "skipped")
-        skip_cnt = sum(1 for r in final_results if r.get("status") == "skipped")
-        fail_cnt = sum(1 for r in final_results if not r.get("ok"))
-        session.finalize(ok=all_ok, summary=f"{ok_cnt} installed, {skip_cnt} skipped, {fail_cnt} failed")
+    if not multi and args.dry_run:
+        early = _execute_item(to_install[0], 1, None)
+        if early is not None:
+            return early
+    else:
+        with InstallSession(
+            action="get",
+            label=", ".join(queries),
+            paths=paths,
+            config=config,
+            total_items=max(1, len(to_install)),
+            json_mode=args.json,
+            dry_run=args.dry_run,
+        ) as session:
+            install_idx = 0
+            for item in plan:
+                if item["status"] == "not_found":
+                    all_ok = False
+                    final_results.append({
+                        "ok": False,
+                        "query": item["query"],
+                        "status": "not_found",
+                        "reason": item["reason"],
+                        "warnings": item["warnings"],
+                    })
+                    continue
+                if item["status"] == "skipped":
+                    final_results.append({"ok": True, "query": item["query"], "status": "skipped"})
+                    continue
+                install_idx += 1
+                early = _execute_item(item, install_idx, session)
+                if early is not None:
+                    session.finalize(ok=False, summary="blocked by hook")
+                    return early
+            if multi:
+                ok_cnt = sum(1 for r in final_results if r.get("ok") and r.get("status") != "skipped")
+                skip_cnt = sum(1 for r in final_results if r.get("status") == "skipped")
+                fail_cnt = sum(1 for r in final_results if not r.get("ok"))
+                session.finalize(ok=all_ok, summary=f"{ok_cnt} installed, {skip_cnt} skipped, {fail_cnt} failed")
+            else:
+                first_res = final_results[0]["result"] if final_results else {}
+                session.finalize(ok=all_ok, summary=first_res.get("message") if all_ok else (first_res.get("reason") or "failed"))
 
     if args.json:
-        print_json({"ok": all_ok, "multi": True, "dry_run": args.dry_run, "queries": queries, "results": final_results})
-    else:
+        if not multi:
+            print_json(final_results[0])
+        else:
+            print_json({"ok": all_ok, "multi": True, "dry_run": args.dry_run, "queries": queries, "results": final_results})
+    elif multi:
         ok_cnt = sum(1 for r in final_results if r.get("ok") and r.get("status") != "skipped")
         skip_cnt = sum(1 for r in final_results if r.get("status") == "skipped")
         fail_cnt = sum(1 for r in final_results if not r.get("ok"))
@@ -867,257 +936,7 @@ def _cmd_get(args: argparse.Namespace) -> int:
         print(f"{red('[FAILED]')} Package name cannot be empty.")
         print("  Suggestion: Run `orbo get <pkg-name>`, e.g., `orbo get obsidian` or `orbo get ripgrep bat fd`.")
         return 1
-    if len(queries) > 1:
-        return _cmd_get_multi(queries, args, paths, config, registry)
-    query = queries[0]
-
-    matches, warnings = search_packages(
-        query,
-        config,
-        prefer=args.prefer,
-        offline=args.offline,
-        limit=args.limit,
-    )
-    if not matches:
-        if args.json:
-            print_json({
-                "ok": False,
-                "query": query,
-                "matches": [],
-                "warnings": warnings,
-                "reason": f"No matching packages found for '{query}'.",
-                "suggestion": f'Check spelling, enable more managers (`orbo managers list`), or run `orbo ask "{query}"`.',
-            })
-        else:
-            print(format_package_matches(query, [], warnings))
-        return 1
-
-    auto_sel_result = None
-    auto_selected_by_hook = False
-    chosen = matches[0]
-    if config.hook_enabled("get_auto_select") and not args.no_hooks and not args.offline:
-        auto_sel_result = run_hook_get_auto_select(query, matches, paths, config)
-        if auto_sel_result.ok and auto_sel_result.selected_index is not None:
-            chosen = matches[auto_sel_result.selected_index]
-            if not args.json:
-                off_tag = "official" if auto_sel_result.official else "unofficial"
-                print(
-                    f"{green('[HOOK:get_auto_select]')} ({auto_sel_result.model}, {off_tag}, "
-                    f"confidence={auto_sel_result.confidence}) selected: {bold(chosen.route.label)}"
-                )
-                if auto_sel_result.reason:
-                    print(f"  Reason: {auto_sel_result.reason}")
-                for w in auto_sel_result.warnings:
-                    print(f"  {yellow('Note:')} {w}")
-            if auto_sel_result.confidence in {"high", "medium"} and auto_sel_result.official:
-                auto_selected_by_hook = True
-        elif not args.json:
-            if auto_sel_result.error:
-                print(f"{yellow('[HOOK:WARN]')} Gemini Lite get_auto_select skipped: {auto_sel_result.error}")
-            else:
-                print(f"{yellow('[HOOK:get_auto_select]')} No clearly official candidate auto-selected: {auto_sel_result.reason}")
-
-    if args.dry_run:
-        trust_res = None
-        if config.hook_enabled("warn_untrusted") and not args.no_hooks and not args.offline:
-            summary = build_install_target_summary(
-                chosen.route.target,
-                route=chosen.route,
-                source_url=chosen.source_url,
-                description=chosen.description,
-                verified=chosen.verified,
-            )
-            _, trust_res = _run_trust_guard(
-                summary, paths, config, dry_run=True, assume_yes=args.yes, allow_untrusted=args.allow_untrusted, json_mode=args.json,
-            )
-        inst_res = install_route(
-            chosen.route,
-            paths,
-            config,
-            registry,
-            source_url=chosen.source_url,
-            name_override=args.name,
-            dry_run=True,
-            allow_scripts=args.allow_scripts,
-            no_sudo=args.no_sudo,
-            candidates=[m.route for m in matches],
-            warnings=warnings,
-        )
-        if args.json:
-            payload: dict[str, object] = {
-                "ok": inst_res.ok,
-                "query": query,
-                "dry_run": True,
-                "selected": chosen.to_dict(),
-                "matches": [m.to_dict() for m in matches],
-                "warnings": warnings,
-                "result": inst_res.to_dict(),
-            }
-            if auto_sel_result is not None:
-                payload["hook_auto_select"] = auto_sel_result.to_dict()
-            if trust_res is not None:
-                payload["hook_trust_check"] = trust_res.to_dict()
-            print_json(payload)
-        else:
-            print(format_package_matches(query, matches, warnings))
-            print()
-            print(format_install_result(inst_res))
-        return 0 if inst_res.ok else 1
-
-    if args.yes or (auto_selected_by_hook and not args.select):
-        pass
-    elif is_interactive() and not args.json:
-        print(format_package_matches(query, matches, warnings))
-        print()
-        if len(matches) == 1 and not args.select:
-            ver = f" ({chosen.route.version})" if chosen.route.version else ""
-            sudo_note = " [requires sudo]" if chosen.route.requires_sudo else ""
-            details = chosen.description or (chosen.source_url or chosen.route.target)
-            confirmed = prompt_confirm_choice(
-                f"Install {chosen.route.label}{ver}{sudo_note}?",
-                default=True,
-                details=details,
-            )
-            if not confirmed:
-                print("Cancelled.")
-                return 0
-        else:
-            picked = pick_package_match(matches, query)
-            if picked is None:
-                print("Cancelled.")
-                return 0
-            chosen = picked
-    else:
-        # Never install silently when non-interactive and --yes was not passed.
-        pref_flag = f" --prefer {chosen.route.manager}" if len(matches) > 1 else ""
-        suggestion = f"Confirm by re-running: `orbo get {query}{pref_flag} --yes`"
-        if args.json:
-            print_json({
-                "ok": False,
-                "needs_confirmation": True,
-                "query": query,
-                "best_match": chosen.to_dict(),
-                "matches": [m.to_dict() for m in matches],
-                "warnings": warnings,
-                "reason": "Confirmation required before installing package matched by `orbo get`.",
-                "suggestion": suggestion,
-            })
-        else:
-            print(format_package_matches(query, matches, warnings))
-            print()
-            print(f"{yellow('[CONFIRM]')} Refusing to install without confirmation in non-interactive mode.")
-            print(f"  Suggestion: {suggestion}")
-        return 1
-
-    trust_res = None
-    get_summary = build_install_target_summary(
-        chosen.route.target,
-        route=chosen.route,
-        source_url=chosen.source_url,
-        description=chosen.description,
-        verified=chosen.verified,
-    )
-    get_summary["query"] = query
-    if config.hook_enabled("warn_untrusted") and not args.no_hooks and not args.offline:
-        proceed, trust_res = _run_trust_guard(
-            get_summary,
-            paths,
-            config,
-            dry_run=False,
-            assume_yes=args.yes,
-            allow_untrusted=args.allow_untrusted,
-            json_mode=args.json,
-        )
-        if not proceed:
-            return 1
-
-    custom_pre: list[Any] = []
-    if not args.no_hooks:
-        proceed_c, custom_pre = _dispatch_custom_hooks(
-            "pre_get",
-            get_summary,
-            paths,
-            config,
-            dry_run=False,
-            offline=args.offline,
-            assume_yes=args.yes,
-            json_mode=args.json,
-        )
-        if not proceed_c:
-            return 1
-
-    confirm_cb = prompt_confirm if (is_interactive() and not args.yes and not args.json) else None
-    with InstallSession(
-        action="get",
-        label=query,
-        paths=paths,
-        config=config,
-        total_items=1,
-        json_mode=args.json,
-        dry_run=False,
-    ) as session:
-        session.start_item(1, 1, f"{query} ({chosen.route.manager})")
-        inst_res = install_route(
-            chosen.route,
-            paths,
-            config,
-            registry,
-            source_url=chosen.source_url,
-            name_override=args.name,
-            dry_run=False,
-            allow_scripts=args.allow_scripts,
-            no_sudo=args.no_sudo,
-            no_auto_update=args.no_auto_update,
-            offline=args.offline,
-            confirm_prompter=confirm_cb,
-            candidates=[m.route for m in matches],
-            warnings=warnings,
-        )
-        session.finish_item(query, ok=inst_res.ok, summary=inst_res.message if inst_res.ok else (inst_res.reason or "failed"))
-        session.finalize(ok=inst_res.ok, summary=inst_res.message if inst_res.ok else (inst_res.reason or "failed"))
-    custom_post: list[Any] = []
-    if not args.no_hooks:
-        _, custom_post = _dispatch_custom_hooks(
-            "post_get",
-            {
-                "query": query,
-                "target": chosen.route.target,
-                "name": inst_res.name,
-                "manager": inst_res.manager,
-                "version": inst_res.version,
-                "ok": inst_res.ok,
-                "install_path": inst_res.install_path,
-                "bin_paths": inst_res.bin_paths,
-                "message": inst_res.message,
-                "reason": inst_res.reason,
-            },
-            paths,
-            config,
-            dry_run=False,
-            offline=args.offline,
-            assume_yes=args.yes,
-            json_mode=args.json,
-        )
-    if args.json:
-        payload = {
-            "ok": inst_res.ok,
-            "query": query,
-            "selected": chosen.to_dict(),
-            "matches": [m.to_dict() for m in matches],
-            "result": inst_res.to_dict(),
-        }
-        if auto_sel_result is not None:
-            payload["hook_auto_select"] = auto_sel_result.to_dict()
-        if trust_res is not None:
-            payload["hook_trust_check"] = trust_res.to_dict()
-        if custom_pre or custom_post:
-            payload["custom_hooks"] = [r.to_dict() for r in (*custom_pre, *custom_post)]
-        print_json(payload)
-    else:
-        print(format_install_result(inst_res))
-        if not inst_res.ok:
-            print("  Tip: Run `orbo debug` to diagnose this failure with Gemini (or `orbo debug --show` to inspect the log).")
-    return 0 if inst_res.ok else 1
+    return _run_get_selection_and_install(queries, args, paths, config, registry)
 
 
 def _cmd_update(args: argparse.Namespace) -> int:
@@ -1268,7 +1087,6 @@ def _cmd_update(args: argparse.Namespace) -> int:
                     print(format_repair_outcomes(repair_outcomes))
                     print()
                 if not args.dry_run:
-                    # Refresh records from registry so repaired updaters are used immediately
                     refreshed = []
                     for old_rec in selected:
                         latest_rec = registry.get_install(old_rec.id)
@@ -1449,6 +1267,7 @@ def _cmd_ask(args: argparse.Namespace) -> int:
                 ) as session:
                     for idx, (rec, target) in enumerate(picked, start=1):
                         session.start_item(idx, len(picked), rec.name)
+                        clear_active_inline()
                         print(bold(f"\n[{idx}/{len(picked)}] Installing {rec.name} ({target})…"))
                         inst_res = install_target(
                             target,
@@ -1459,6 +1278,7 @@ def _cmd_ask(args: argparse.Namespace) -> int:
                             confirm_prompter=prompt_confirm,
                         )
                         session.finish_item(rec.name, ok=inst_res.ok, summary=inst_res.message if inst_res.ok else (inst_res.reason or "failed"))
+                        clear_active_inline()
                         print(format_install_result(inst_res))
                         if not inst_res.ok:
                             all_ok = False
@@ -1466,7 +1286,6 @@ def _cmd_ask(args: argparse.Namespace) -> int:
                 return 0 if all_ok else 1
         return 0
 
-    # Multi-query `orbo ask program1 / program 2 / program 3`
     total_q = len(queries)
     if not args.json:
         sys.stderr.write(f"[orbo] Running {total_q} Gemini queries in parallel…\n")
@@ -1534,6 +1353,7 @@ def _cmd_ask(args: argparse.Namespace) -> int:
                 ) as session:
                     for p_idx, (rec, target) in enumerate(all_picked, start=1):
                         session.start_item(p_idx, len(all_picked), rec.name)
+                        clear_active_inline()
                         print(bold(f"\n[{p_idx}/{len(all_picked)}] Installing {rec.name} ({target})…"))
                         inst_res = install_target(
                             target,
@@ -1544,6 +1364,7 @@ def _cmd_ask(args: argparse.Namespace) -> int:
                             confirm_prompter=prompt_confirm,
                         )
                         session.finish_item(rec.name, ok=inst_res.ok, summary=inst_res.message if inst_res.ok else (inst_res.reason or "failed"))
+                        clear_active_inline()
                         print(format_install_result(inst_res))
                         if not inst_res.ok:
                             all_inst_ok = False
@@ -1552,1094 +1373,10 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     return 0 if all_ask_ok else 1
 
 
-def _cmd_auth(args: argparse.Namespace) -> int:
-    paths, config, _registry = _load_runtime()
-    action = args.auth_action
-    if action is None:
-        if is_interactive():
-            run_interactive_auth_setup(paths, config)
-            return 0
-        action = "status"
-
-    if action in {"setup", "interactive"}:
-        if not is_interactive():
-            print(f"{red('[FAILED]')} Interactive auth setup requires a terminal.")
-            print("  Suggestion: Use `orbo auth set-key`, `orbo auth login`, `orbo auth mode <mode>`, or `orbo auth set-model <model>`.")
-            return 1
-        run_interactive_auth_setup(paths, config)
-        return 0
-
-    if action == "status":
-        status = auth_status_summary(paths, config)
-        if getattr(args, "json", False):
-            print_json(status)
-        else:
-            print(bold("orbo AI authentication status:"))
-            state = green("configured") if status["configured"] else yellow("not configured")
-            print(f"  Status:          {state}")
-            print(f"  Preference:      {status['auth_mode_preference']}")
-            print(f"  Active mode:     {status['active_mode'] or '-'}")
-            print(f"  Active source:   {status['active_source'] or '-'}")
-            print(f"  Default model:   {status['default_model']}")
-            print(f"  Stored API key:  {'yes' if status['has_stored_api_key'] else 'no'}")
-            print(f"  Stored OAuth:    {'yes' if status['has_stored_oauth_token'] else 'no'}")
-            print(f"  gcloud present:  {'yes' if status['has_gcloud'] else 'no'}")
-        return 0
-
-    if action == "set-key":
-        key = args.key
-        if not key:
-            if not sys.stdin.isatty():
-                key = sys.stdin.read().strip()
-            else:
-                key = getpass.getpass("Enter Gemini API key: ").strip()
-        try:
-            save_api_key(paths, key)
-        except ValueError as exc:
-            print(f"{red('[FAILED]')} {exc}")
-            return 1
-        print(f"{green('[OK]')} Saved Gemini API key securely to {paths.credentials_file} (mode 0600).")
-        return 0
-
-    if action == "login":
-        cs_path = Path(args.client_secrets).expanduser() if args.client_secrets else None
-        ok, msg, suggestion = run_oauth_login(
-            paths,
-            client_secrets_path=cs_path,
-            project_id=args.project,
-            open_browser=not args.no_browser,
-        )
-        if ok:
-            print(f"{green('[OK]')} {msg}")
-            return 0
-        print(f"{red('[FAILED]')} {msg}")
-        if suggestion:
-            print(f"  Suggestion: {suggestion}")
-        return 1
-
-    if action == "logout":
-        removed = clear_auth(paths)
-        if removed:
-            print(f"{green('[OK]')} Cleared stored auth file(s): {', '.join(removed)}")
-        else:
-            print("No stored orbo auth credentials found.")
-        return 0
-
-    if action == "set-model":
-        config.default_model = args.model.strip()
-        save_config(paths, config)
-        print(f"{green('[OK]')} Default Gemini model set to '{config.default_model}'.")
-        return 0
-
-    if action == "mode":
-        config.auth_mode = args.mode
-        save_config(paths, config)
-        print(f"{green('[OK]')} Auth mode preference set to '{config.auth_mode}'.")
-        return 0
-
-    return 2
-
-
-def _cmd_managers(args: argparse.Namespace) -> int:
-    paths, config, _registry = _load_runtime()
-    action = args.pm_action
-    if action is None:
-        if is_interactive():
-            run_interactive_managers_select(paths, config)
-            return 0
-        action = "list"
-
-    if action in {"select", "toggle"}:
-        if not is_interactive():
-            print(f"{red('[FAILED]')} Interactive manager selection requires a terminal.")
-            print("  Suggestion: Use `orbo managers list`, `orbo managers enable <name>`, or `orbo managers disable <name>`.")
-            return 1
-        run_interactive_managers_select(paths, config)
-        return 0
-
-    if action == "list":
-        items = list_managers(config, probe_versions=getattr(args, "versions", False))
-        if getattr(args, "json", False):
-            print_json([m.to_dict() for m in items])
-        else:
-            print(format_managers(items))
-        return 0
-
-    if action == "install" and not args.name:
-        if not is_interactive():
-            print(f"{red('[FAILED]')} Specify a manager name when running non-interactively.")
-            print("  Suggestion: Run `orbo managers install <name>`, `orbo managers list`, or `orbo self-install --dry-run`.")
-            return 1
-        run_interactive_managers_install(
-            paths,
-            config,
-            dry_run=args.dry_run,
-            no_sudo=args.no_sudo,
-            allow_scripts=args.allow_scripts,
-        )
-        return 0
-
-    name = resolve_manager_alias(args.name)
-    if name not in MANAGER_SPECS:
-        print(f"{red('[FAILED]')} Unknown manager '{args.name}'.")
-        print("  Suggestion: Run `orbo managers list` to see available managers.")
-        return 1
-
-    if action == "info":
-        st = get_manager_status(name, config, probe_version=True)
-        if args.json:
-            print_json(st.to_dict())
-        else:
-            print(format_managers([st]))
-        return 0
-
-    if action == "enable":
-        config.enabled_managers[name] = True
-        save_config(paths, config)
-        st = get_manager_status(name, config)
-        if st.installed:
-            print(f"{green('[OK]')} Enabled '{name}'.")
-            return 0
-        print(f"{yellow('[WARN]')} Marked '{name}' enabled, but it is not installed yet.")
-        print(f"  Suggestion: Run `orbo managers install {name}` or: {st.install_hint}")
-        return 0
-
-    if action == "disable":
-        config.enabled_managers[name] = False
-        save_config(paths, config)
-        print(f"{green('[OK]')} Disabled '{name}'.")
-        return 0
-
-    if action == "install":
-        confirm_cb = prompt_confirm if is_interactive() else None
-        with InstallSession(
-            action="managers-install",
-            label=name,
-            paths=paths,
-            config=config,
-            total_items=1,
-            json_mode=False,
-            dry_run=args.dry_run,
-        ) as session:
-            session.start_item(1, 1, name)
-            ok, msg, suggestion = install_manager(
-                name,
-                paths=paths,
-                config=config,
-                dry_run=args.dry_run,
-                no_sudo=args.no_sudo,
-                allow_scripts=args.allow_scripts,
-                confirm_prompter=confirm_cb,
-                interactive_io=is_interactive(),
-            )
-            session.finish_item(name, ok=ok, summary=msg[:80])
-            session.finalize(ok=ok, summary=msg)
-        if ok:
-            if not args.dry_run:
-                config.enabled_managers[name] = True
-                save_config(paths, config)
-            print(f"{green('[OK]')} {msg}")
-            return 0
-        print(f"{red('[FAILED]')} {msg}")
-        if suggestion:
-            print(f"  Suggestion: {suggestion}")
-        if not args.dry_run:
-            print("  Tip: Run `orbo debug` to diagnose this failure with Gemini.")
-        return 1
-
-    return 2
-
-
-def _cmd_self_install(args: argparse.Namespace) -> int:
-    if args.include_containers and args.no_containers:
-        print(f"{red('[FAILED]')} Cannot combine --include-containers and --no-containers.")
-        return 1
-
-    paths, config, _registry = _load_runtime(bin_dir_override=args.bin_dir)
-    include_containers = bool(args.include_containers)
-    exclude_containers = bool(args.no_containers)
-
-    if is_interactive() and not args.yes and not args.json and not args.dry_run:
-        actions, _changed = run_interactive_self_install(
-            paths,
-            config,
-            dry_run=args.dry_run,
-            no_sudo=args.no_sudo,
-            allow_scripts=args.allow_scripts,
-            include_containers=include_containers,
-            exclude_containers=exclude_containers,
-            skip_self=args.skip_self,
-            persist=True,
-        )
-        return 0 if all(a.status != "failed" for a in actions) else 1
-
-    overview = get_self_install_overview(
-        config,
-        paths=paths,
-        include_containers=include_containers,
-        exclude_containers=exclude_containers,
-        no_sudo=args.no_sudo,
-    )
-    selected_names = [c.status.name for c in overview.candidates if c.default_selected]
-
-    if args.dry_run:
-        actions, _changed = execute_self_install(
-            selected_names,
-            paths,
-            config,
-            dry_run=True,
-            no_sudo=args.no_sudo,
-            allow_scripts=args.allow_scripts,
-            skip_self=args.skip_self,
-            persist=False,
-        )
-        if args.json:
-            print_json({
-                "ok": True,
-                "dry_run": True,
-                "selected": selected_names,
-                "actions": [a.to_dict() for a in actions],
-                "already_ready": [m.name for m in overview.already_ready],
-                "foreign_distro": [m.name for m in overview.foreign_distro],
-                "manual_only": [{"name": m.name, "install_hint": m.install_hint} for m in overview.manual_only],
-            })
-        else:
-            print(
-                format_self_install_results(
-                    actions,
-                    already_ready=overview.already_ready,
-                    foreign_distro=overview.foreign_distro,
-                    manual_only=overview.manual_only,
-                    dry_run=True,
-                )
-            )
-        return 0
-
-    if not args.yes:
-        preview_actions, _ = execute_self_install(
-            selected_names,
-            paths,
-            config,
-            dry_run=True,
-            no_sudo=args.no_sudo,
-            allow_scripts=args.allow_scripts,
-            skip_self=args.skip_self,
-            persist=False,
-        )
-        needs_scripts = any(
-            c.plan.requires_script_consent
-            for c in overview.candidates
-            if c.default_selected
-        )
-        extra_flags = " --allow-scripts" if needs_scripts else ""
-        suggestion = (
-            f"Run interactively in a terminal, preview with `orbo self-install --dry-run`, "
-            f"or confirm with `orbo self-install --yes{extra_flags}`."
-        )
-        if args.json:
-            print_json({
-                "ok": False,
-                "needs_confirmation": True,
-                "selected": selected_names,
-                "actions": [a.to_dict() for a in preview_actions],
-                "already_ready": [m.name for m in overview.already_ready],
-                "foreign_distro": [m.name for m in overview.foreign_distro],
-                "manual_only": [{"name": m.name, "install_hint": m.install_hint} for m in overview.manual_only],
-                "reason": "Confirmation required before running `orbo self-install` in non-interactive mode.",
-                "suggestion": suggestion,
-            })
-        else:
-            print(
-                format_self_install_results(
-                    preview_actions,
-                    already_ready=overview.already_ready,
-                    foreign_distro=overview.foreign_distro,
-                    manual_only=overview.manual_only,
-                    dry_run=True,
-                )
-            )
-            print()
-            print(f"{yellow('[CONFIRM]')} Refusing to run self-install without confirmation in non-interactive mode.")
-            print(f"  Suggestion: {suggestion}")
-        return 1
-
-    with InstallSession(
-        action="self-install",
-        label=f"{len(selected_names)} installers",
-        paths=paths,
-        config=config,
-        total_items=max(1, len(selected_names)),
-        json_mode=args.json,
-        dry_run=False,
-    ) as session:
-        actions, config_changed = execute_self_install(
-            selected_names,
-            paths,
-            config,
-            dry_run=False,
-            no_sudo=args.no_sudo,
-            allow_scripts=args.allow_scripts,
-            skip_self=args.skip_self,
-            persist=True,
-            confirm_prompter=None,
-            interactive_io=(is_interactive() and not args.json),
-        )
-        all_ok = all(a.status != "failed" for a in actions)
-        session.finalize(ok=all_ok, summary=f"{sum(1 for a in actions if a.status == 'ok')} installed, {sum(1 for a in actions if a.status == 'failed')} failed")
-    if args.json:
-        print_json({
-            "ok": all_ok,
-            "dry_run": False,
-            "config_changed": config_changed,
-            "selected": selected_names,
-            "actions": [a.to_dict() for a in actions],
-            "already_ready": [m.name for m in overview.already_ready],
-            "foreign_distro": [m.name for m in overview.foreign_distro],
-            "manual_only": [{"name": m.name, "install_hint": m.install_hint} for m in overview.manual_only],
-        })
-    else:
-        print(
-            format_self_install_results(
-                actions,
-                already_ready=overview.already_ready,
-                foreign_distro=overview.foreign_distro,
-                manual_only=overview.manual_only,
-                dry_run=False,
-            )
-        )
-    return 0 if all_ok else 1
-
-
-def _cmd_config(args: argparse.Namespace) -> int:
-    paths, config, _registry = _load_runtime()
-    action = args.cfg_action
-    if action is None:
-        if is_interactive():
-            run_interactive_config(paths, config)
-            return 0
-        print(json.dumps(config.to_dict(), indent=2))
-        return 0
-    if action in {"interactive", "edit", "menu"}:
-        if not is_interactive():
-            print(f"{red('[FAILED]')} Interactive configuration requires a terminal.")
-            print("  Suggestion: Use `orbo config show`, `orbo config get <key>`, or `orbo config set <key> <value>`.")
-            return 1
-        run_interactive_config(paths, config)
-        return 0
-    if action == "show":
-        if args.json:
-            print_json(config.to_dict())
-        else:
-            print(json.dumps(config.to_dict(), indent=2))
-        return 0
-    if action == "prompt":
-        config.prompt_on_tie = args.state == "on"
-        if config.prompt_on_tie:
-            config.on_tie = "prompt"
-        elif config.on_tie == "prompt":
-            config.on_tie = "first"
-        save_config(paths, config)
-        print(f"{green('[OK]')} Prompting on equal routes is now {'ENABLED' if config.prompt_on_tie else 'DISABLED'}.")
-        return 0
-    if action == "model":
-        config.default_model = args.model.strip()
-        save_config(paths, config)
-        print(f"{green('[OK]')} Default AI model set to '{config.default_model}'.")
-        return 0
-    if action == "reset":
-        save_config(paths, Config())
-        print(f"{green('[OK]')} Reset configuration to defaults at {paths.config_file}.")
-        return 0
-    if action == "get":
-        data = config.to_dict()
-        if args.key not in data:
-            print(f"{red('[FAILED]')} Unknown config key '{args.key}'.")
-            return 1
-        print(json.dumps(data[args.key]))
-        return 0
-    if action == "set":
-        key, value = args.key, args.value
-        try:
-            if key in {"prompt_on_tie", "verify_before_update", "auto_add_path", "auto_update", "retain_logs", "prefer_user_scope", "allow_http_download", "offer_containers"}:
-                setattr(config, key, parse_bool_value(value))
-            elif key == "preferred_container_runtime":
-                norm = value.strip().lower()
-                if norm == "k8s":
-                    norm = "kubernetes"
-                if norm not in {"auto", "podman", "docker", "kubernetes"}:
-                    raise ValueError("preferred_container_runtime must be one of: auto, podman, docker, kubernetes")
-                config.preferred_container_runtime = norm
-            elif key == "on_tie":
-                if value not in {"prompt", "first", "fail"}:
-                    raise ValueError("on_tie must be one of: prompt, first, fail")
-                config.on_tie = value
-                config.prompt_on_tie = value == "prompt"
-            elif key == "auth_mode":
-                if value not in {"auto", "api_key", "oauth", "gcloud"}:
-                    raise ValueError("auth_mode must be one of: auto, api_key, oauth, gcloud")
-                config.auth_mode = value
-            elif key == "max_download_mb":
-                iv = int(value)
-                if iv <= 0:
-                    raise ValueError("max_download_mb must be > 0")
-                config.max_download_mb = iv
-            elif key in {"default_model", "hooks_model", "bin_dir", "apps_dir", "npm_prefix"}:
-                setattr(config, key, None if value.lower() in {"null", "none"} else value)
-            elif key == "tie_break_order":
-                config.tie_break_order = [x.strip() for x in value.split(",") if x.strip()]
-            else:
-                raise ValueError(f"Unsupported or read-only config key: {key}")
-        except ValueError as exc:
-            print(f"{red('[FAILED]')} {exc}")
-            return 1
-        save_config(paths, config)
-        print(f"{green('[OK]')} Set {key} = {getattr(config, key)!r}")
-        return 0
-    return 2
-
-
-def _cmd_list(args: argparse.Namespace) -> int:
-    paths, config, registry = _load_runtime()
-    records = registry.list_installs()
-    use_system = (config.hook_enabled("list_system_packages") or args.system) and not args.no_hooks
-    use_audit = (config.hook_enabled("list_trust_audit") or args.audit) and not args.no_hooks
-    use_repair = (config.hook_enabled("list_repair_hooks") or args.repair) and not args.no_hooks
-    has_custom_list = (not args.no_hooks) and any(hk.enabled and hk.event == "post_list" for hk in config.custom_hooks)
-
-    if not (use_system or use_audit or use_repair or has_custom_list):
-        if args.json:
-            print_json([r.to_dict() for r in records])
-        else:
-            print(format_install_list(records))
-        return 0
-
-    packages = (
-        gather_system_packages(paths, config, registry)
-        if use_system
-        else [record_to_system_package(r) for r in records]
-    )
-    if not args.json:
-        if use_system:
-            print(format_system_package_list(packages))
-        else:
-            print(format_install_list(records))
-
-    audit_report = None
-    repair_outcomes = []
-    if use_audit or use_repair:
-        audit_report = run_hook_package_audit(
-            packages,
-            paths,
-            config,
-            registry,
-            mode="list",
-            include_repairs=use_repair,
-        )
-        if not args.json:
-            print()
-            print(format_package_audit(audit_report))
-        if use_repair and audit_report.repairs:
-            if args.dry_run:
-                repair_outcomes = apply_repair_actions(
-                    audit_report.repairs, paths, config, registry, dry_run=True, no_sudo=args.no_sudo,
-                )
-            elif is_interactive() and not args.json:
-                picked_repairs = pick_repairs(
-                    audit_report.repairs,
-                    title="Apply updater & hook repairs?",
-                )
-                if picked_repairs:
-                    repair_outcomes = apply_repair_actions(
-                        picked_repairs, paths, config, registry, dry_run=False, no_sudo=args.no_sudo,
-                    )
-            elif args.yes:
-                safe_repairs = [r for r in audit_report.repairs if r.safe_auto]
-                if safe_repairs:
-                    repair_outcomes = apply_repair_actions(
-                        safe_repairs, paths, config, registry, dry_run=False, no_sudo=args.no_sudo,
-                    )
-            if repair_outcomes and not args.json:
-                print()
-                print(format_repair_outcomes(repair_outcomes))
-
-    custom_post: list[Any] = []
-    if has_custom_list:
-        _, custom_post = _dispatch_custom_hooks(
-            "post_list",
-            {
-                "tracked_count": len(records),
-                "total_count": len(packages),
-                "packages": [p.to_dict() for p in packages[:80]],
-            },
-            paths,
-            config,
-            dry_run=args.dry_run,
-            offline=False,
-            assume_yes=args.yes,
-            json_mode=args.json,
-        )
-
-    if args.json:
-        payload: dict[str, object] = {
-            "tracked": [r.to_dict() for r in records],
-            "packages": [p.to_dict() for p in packages],
-        }
-        if audit_report is not None:
-            payload["audit"] = audit_report.to_dict()
-        if repair_outcomes:
-            payload["repairs"] = [r.to_dict() for r in repair_outcomes]
-        if custom_post:
-            payload["custom_hooks"] = [r.to_dict() for r in custom_post]
-        print_json(payload)
-    return 0
-
-
-def _cmd_hooks(args: argparse.Namespace) -> int:
-    paths, config, _registry = _load_runtime()
-    action = args.h_action
-    valid_keys = [k for k, _, _ in HOOK_SPECS]
-
-    if action is None:
-        if is_interactive():
-            run_interactive_hooks_settings(paths, config)
-            return 0
-        action = "status"
-
-    if action in {"setup", "interactive", "config"}:
-        if not is_interactive():
-            print(f"{red('[FAILED]')} Interactive hooks menu requires a terminal.")
-            print("  Suggestion: Use `orbo hooks status`, `orbo hooks enable <name|all>`, `orbo hooks disable <name|all>`, `orbo hooks create \"...\"`, or `orbo hooks model <model>`.")
-            return 1
-        run_interactive_hooks_settings(paths, config)
-        return 0
-
-    if action == "status":
-        auth = auth_status_summary(paths, config)
-        if getattr(args, "json", False):
-            print_json({
-                "hooks": {k: config.hook_enabled(k) for k in valid_keys},
-                "custom_hooks": [hk.to_dict() for hk in config.custom_hooks],
-                "hooks_model": config.hooks_model,
-                "ai_auth_configured": auth["configured"],
-                "ai_auth_mode": auth["active_mode"],
-            })
-        else:
-            print(format_hooks_status(config, auth))
-        return 0
-
-    if action == "model":
-        config.hooks_model = args.model.strip()
-        save_config(paths, config)
-        print(f"{green('[OK]')} Hooks Gemini model set to '{config.hooks_model}'.")
-        return 0
-
-    if action in {"create", "add", "new"}:
-        req = " ".join(args.description).strip()
-        draft = generate_custom_hook_with_gemini(
-            req,
-            paths,
-            config,
-            model_override=args.model,
-        )
-        if not draft.ok or draft.hook is None:
-            if args.json:
-                print_json(draft.to_dict())
-            else:
-                print(format_custom_hook_draft(draft))
-            return 1
-
-        hk = draft.hook
-        if args.dry_run:
-            if args.json:
-                print_json({"ok": True, "dry_run": True, **draft.to_dict()})
-            else:
-                print(format_custom_hook_draft(draft))
-                print(f"\n{yellow('[DRY-RUN]')} Hook '{hk.id}' was not saved.")
-            return 0
-
-        enable_now = bool(args.enable)
-        if enable_now and hk.kind == "shell_command" and not args.yes:
-            if is_interactive() and not args.json:
-                print(format_custom_hook_draft(draft))
-                print()
-                enable_now = prompt_confirm_choice(
-                    f"Confirm you reviewed this shell command and want to enable '{hk.id}' on '{hk.event}'?",
-                    default=False,
-                    details=hk.command,
-                )
-            else:
-                enable_now = False
-                if not args.json:
-                    print(
-                        f"{yellow('[WARN]')} Saved shell_command hook '{hk.id}' DISABLED for safety. "
-                        f"Inspect it, then run `orbo hooks enable {hk.id}` (or pass `--enable --yes`)."
-                    )
-        hk.enabled = enable_now
-        config.upsert_custom_hook(hk)
-        save_config(paths, config)
-        if args.json:
-            print_json({"ok": True, "saved": True, **draft.to_dict()})
-        else:
-            print(format_custom_hook_draft(draft))
-            state = green("enabled") if hk.enabled else yellow("disabled")
-            print(f"\n{green('[OK]')} Saved custom hook '{hk.id}' ({state}).")
-        return 0
-
-    if action in {"remove", "delete"}:
-        removed = config.remove_custom_hook(args.name.strip())
-        if not removed:
-            print(f"{red('[FAILED]')} Custom hook '{args.name}' not found.")
-            print("  Suggestion: Run `orbo hooks status` to list custom hook IDs.")
-            return 1
-        save_config(paths, config)
-        print(f"{green('[OK]')} Removed custom hook '{args.name.strip()}'.")
-        return 0
-
-    if action in {"enable", "disable"}:
-        raw_target = args.name.strip()
-        target = raw_target.lower().replace("-", "_")
-        want = action == "enable"
-        if target == "all":
-            config.hooks = {k: want for k in valid_keys}
-            if not want:
-                for hk in config.custom_hooks:
-                    hk.enabled = False
-            save_config(paths, config)
-            extra = " (and all custom hooks)" if (not want and config.custom_hooks) else ""
-            print(f"{green('[OK]')} {'Enabled' if want else 'Disabled'} all {len(valid_keys)} built-in hooks{extra}.")
-            return 0
-        if target in valid_keys:
-            config.hooks[target] = want
-            save_config(paths, config)
-            print(f"{green('[OK]')} {'Enabled' if want else 'Disabled'} hook '{target}'.")
-            return 0
-        custom = config.get_custom_hook(raw_target) or config.get_custom_hook(target)
-        if custom is not None:
-            custom.enabled = want
-            save_config(paths, config)
-            print(f"{green('[OK]')} {'Enabled' if want else 'Disabled'} custom hook '{custom.id}'.")
-            return 0
-        custom_ids = [hk.id for hk in config.custom_hooks]
-        all_valid = [*valid_keys, *custom_ids]
-        print(f"{red('[FAILED]')} Unknown hook '{args.name}'.")
-        print(f"  Suggestion: Valid hooks are: {', '.join(all_valid)}, or `all`.")
-        return 1
-
-    return 2
-
-
-def _cmd_info(args: argparse.Namespace) -> int:
-    _paths, _config, registry = _load_runtime()
-    query = " ".join(args.query).strip() if args.query else ""
-    if not query or args.select:
-        if args.json or not is_interactive():
-            print(f"{red('[FAILED]')} Specify an installation name/ID (or run interactively in a terminal).")
-            print("  Suggestion: Run `orbo list` to see tracked installations.")
-            return 1
-        all_records = registry.list_installs()
-        if not all_records:
-            print("No installations tracked yet.")
-            return 0
-        picked = pick_installs(all_records, title="Select an installation to inspect", multi=False)
-        if not picked:
-            print("Cancelled.")
-            return 0
-        rec = picked[0]
-    else:
-        res = resolve_update_target(registry, query)
-        if res.error:
-            if res.ambiguous and is_interactive() and not args.json:
-                picked = pick_installs(
-                    [r for _, r, _ in res.ambiguous],
-                    title=f"Multiple matches for '{query}' — select one to inspect",
-                    multi=False,
-                )
-                if not picked:
-                    print("Cancelled.")
-                    return 0
-                rec = picked[0]
-            else:
-                print(f"{red('[FAILED]')} {res.error}")
-                if res.suggestion:
-                    print(f"  Suggestion: {res.suggestion}")
-                return 1
-        else:
-            rec = res.selected[0]
-    hist = registry.get_history(rec.id)
-    if args.json:
-        print_json({"installation": rec.to_dict(), "history": hist})
-    else:
-        print(bold(f"{rec.name} (id={rec.id})"))
-        print(f"  Version:      {rec.version or '-'}")
-        print(f"  Manager:      {rec.manager} ({rec.install_kind})")
-        print(f"  Source:       {rec.source}")
-        print(f"  Source URL:   {rec.source_url or '-'}")
-        print(f"  Install path: {rec.install_path or '-'}")
-        print(f"  Binaries:     {', '.join(rec.bin_paths) or '-'}")
-        print(f"  SHA-256:      {rec.source_sha256 or '-'}")
-        print(f"  Installed:    {rec.installed_at}")
-        print(f"  Updated:      {rec.updated_at}")
-        print(f"  Last verify:  {rec.last_verify_status or 'unverified'} ({rec.last_verified_at or '-'})")
-        print(f"  Tracked files:{len(rec.files)}")
-    return 0
-
-
-def _cmd_remove(args: argparse.Namespace) -> int:
-    _paths, _config, registry = _load_runtime()
-    query = " ".join(args.query).strip() if args.query else ""
-    targets = []
-    if not query or args.select:
-        if args.json or not is_interactive():
-            print(f"{red('[FAILED]')} Specify an installation name/ID (or run interactively in a terminal).")
-            print("  Suggestion: Run `orbo list` to see tracked installations.")
-            return 1
-        all_records = registry.list_installs()
-        if not all_records:
-            print("No installations tracked yet.")
-            return 0
-        targets = pick_installs(all_records, title="Select installation(s) to remove", multi=True)
-        if not targets:
-            print("Cancelled.")
-            return 0
-    else:
-        res = resolve_update_target(registry, query)
-        if res.error:
-            if res.ambiguous and is_interactive() and not args.json:
-                targets = pick_installs(
-                    [r for _, r, _ in res.ambiguous],
-                    title=f"Multiple matches for '{query}' — select installation(s) to remove",
-                    multi=True,
-                )
-                if not targets:
-                    print("Cancelled.")
-                    return 0
-            else:
-                print(f"{red('[FAILED]')} {res.error}")
-                if res.suggestion:
-                    print(f"  Suggestion: {res.suggestion}")
-                return 1
-        else:
-            targets = [res.selected[0]]
-
-    if is_interactive() and not args.yes and not args.dry_run and not args.json:
-        names = ", ".join(r.name for r in targets)
-        if not prompt_confirm_choice(
-            f"Uninstall and unregister {len(targets)} installation(s): {names}?",
-            default=False,
-        ):
-            print("Cancelled.")
-            return 0
-
-    results = [
-        remove_tracked_install(rec, registry, dry_run=args.dry_run, no_sudo=args.no_sudo)
-        for rec in targets
-    ]
-    if args.json:
-        print_json(results[0].to_dict() if len(results) == 1 else [r.to_dict() for r in results])
-    else:
-        for out in results:
-            print(format_install_result(out))
-    return 0 if all(r.ok for r in results) else 1
-
-
-def _collect_enabled_shell_env(paths: AppPaths, config: Config) -> tuple[list[Path], list]:
-    all_dirs: list[Path] = [paths.bin_dir]
-    all_hooks = []
-    for st in list_managers(config, probe_versions=False, paths=paths):
-        if not st.enabled:
-            continue
-        m_dirs, m_hooks = shell_env_for_manager(st.name, paths, config)
-        all_dirs.extend(m_dirs)
-        all_hooks.extend(m_hooks)
-    return all_dirs, all_hooks
-
-
-def _cmd_path(args: argparse.Namespace) -> int:
-    paths, config, _registry = _load_runtime()
-    all_dirs, all_hooks = _collect_enabled_shell_env(paths, config)
-    if args.ensure:
-        res = ensure_path_entries(all_dirs, hooks=all_hooks, dry_run=args.dry_run, auto_modify=True)
-        if res.already_in_path:
-            print(f"{green('[OK]')} {paths.bin_dir} and all enabled installer paths are already on PATH.")
-        else:
-            for inst in res.instructions:
-                print(inst)
-        return 0
-    present = is_in_path(paths.bin_dir)
-    missing_extra = [
-        str(d)
-        for d in dict.fromkeys(all_dirs)
-        if d != paths.bin_dir and not is_in_path(d)
-    ]
-    if present and not missing_extra:
-        print(f"{green('[OK]')} {paths.bin_dir} and all enabled installer paths are on PATH.")
-        return 0
-    if present:
-        print(f"{green('[OK]')} {paths.bin_dir} is on PATH.")
-    else:
-        print(f"{yellow('[WARN]')} {paths.bin_dir} is NOT on PATH. Run `orbo path --ensure` to add it.")
-    if missing_extra:
-        print(f"{yellow('[WARN]')} Enabled installer path(s) missing from PATH: {', '.join(missing_extra)}")
-        print("  Suggestion: Run `orbo path --ensure` to add them to your shell config.")
-    return 0 if present else 1
-
-
-def _cmd_containers(args: argparse.Namespace) -> int:
-    paths, config, registry = _load_runtime()
-    action = args.c_action
-    if action is None:
-        if is_interactive():
-            run_interactive_container_settings(paths, config)
-            return 0
-        action = "status"
-
-    if action in {"setup", "interactive", "config"}:
-        if not is_interactive():
-            print(f"{red('[FAILED]')} Interactive container configuration requires a terminal.")
-            print("  Suggestion: Use `orbo containers status|enable|disable|runtime`, or `orbo config set offer_containers on`.")
-            return 1
-        run_interactive_container_settings(paths, config)
-        return 0
-
-    if action == "status":
-        env = probe_container_environment(config)
-        if getattr(args, "json", False):
-            print_json(env.to_dict())
-            return 0
-        print(bold("orbo optional container support:"))
-        state = green("enabled") if env.offer_containers else yellow("disabled (opt-in)")
-        print(f"  Offer containers:  {state}")
-        print(f"  Preferred runtime: {env.preferred_runtime}")
-        print(f"  Enabled runtimes:  {', '.join(env.enabled_runtimes) if env.enabled_runtimes else '-'}")
-        print(f"  podman:            {env.podman or 'not installed'}")
-        print(f"  docker:            {env.docker or 'not installed'}")
-        print(f"  buildah:           {env.buildah or 'not installed'}")
-        print(f"  kubectl:           {env.kubectl or 'not installed'}")
-        print(f"  helm:              {env.helm or 'not installed'}")
-        print(f"  kind / minikube:   {env.kind or '-'} / {env.minikube or '-'}")
-        if env.kube_context:
-            print(f"  kube context:      {env.kube_context}")
-        if not env.offer_containers:
-            print("\n  Enable with: `orbo containers enable` (or `orbo config set offer_containers on`).")
-        return 0
-
-    if action == "enable":
-        config.offer_containers = True
-        save_config(paths, config)
-        print(f"{green('[OK]')} Optional container support is now ENABLED.")
-        env = probe_container_environment(config)
-        if env.enabled_runtimes:
-            print(f"  Active runtimes: {', '.join(env.enabled_runtimes)}")
-        else:
-            print(f"  {yellow('Note:')} Install a runtime with `orbo managers install podman`, `docker`, or `kubernetes`.")
-        return 0
-
-    if action == "disable":
-        config.offer_containers = False
-        save_config(paths, config)
-        print(f"{green('[OK]')} Optional container support is now DISABLED.")
-        return 0
-
-    if action == "runtime":
-        rt = args.runtime.strip().lower()
-        if rt == "k8s":
-            rt = "kubernetes"
-        config.preferred_container_runtime = rt
-        save_config(paths, config)
-        print(f"{green('[OK]')} Preferred container runtime set to '{rt}'.")
-        return 0
-
-    if action == "build":
-        cart = detect_container_artifact(args.target)
-        if cart is None:
-            print(f"{red('[FAILED]')} No Containerfile/Dockerfile, Compose file, Kustomize dir, Helm chart, or Kubernetes manifest found at '{args.target}'.")
-            print("  Suggestion: Pass a Dockerfile, Containerfile, docker-compose.yml, k8s manifest, Chart.yaml, or directory containing one.")
-            return 1
-
-        def _pick_rt(choices: list[str]) -> str | None:
-            from .tui import SelectOption, select_one
-
-            return select_one(
-                "Choose container runtime:",
-                [SelectOption(value=r, label=r) for r in choices],
-                default_index=0,
-            )
-
-        with InstallSession(
-            action="containers-build",
-            label=args.name or Path(args.target).name,
-            paths=paths,
-            config=config,
-            total_items=1,
-            json_mode=args.json,
-            dry_run=args.dry_run,
-        ) as session:
-            session.start_item(1, 1, args.name or Path(args.target).name)
-            res = build_or_apply_container(
-                cart,
-                paths,
-                config,
-                registry,
-                runtime_override=args.runtime,
-                name_override=args.name,
-                image_tag=args.tag,
-                namespace=args.namespace,
-                kube_context=args.kube_context,
-                dry_run=args.dry_run,
-                assume_yes=args.yes,
-                allow_explicit=True,
-                confirm_prompter=prompt_confirm if (is_interactive() and not args.yes and not args.json) else None,
-                runtime_prompter=_pick_rt if (is_interactive() and not args.yes and not args.json) else None,
-            )
-            session.finish_item(res.name or args.target, ok=res.ok, summary=res.message if res.ok else (res.reason or "failed"))
-            session.finalize(ok=res.ok, summary=res.message if res.ok else (res.reason or "failed"))
-        if args.json:
-            print_json(res.to_dict())
-        else:
-            print(format_install_result(res))
-        return 0 if res.ok else 1
-
-    return 2
-
-
-def _cmd_doctor(args: argparse.Namespace) -> int:
-    paths, config, registry = _load_runtime()
-    auth = auth_status_summary(paths, config)
-    mgrs = list_managers(config, probe_versions=False)
-    enabled_count = sum(1 for m in mgrs if m.enabled)
-    on_path = is_in_path(paths.bin_dir)
-    all_dirs, _all_hooks = _collect_enabled_shell_env(paths, config)
-    missing_mgr_paths = [
-        str(d)
-        for d in dict.fromkeys(all_dirs)
-        if d != paths.bin_dir and not is_in_path(d)
-    ]
-    tracked_count = len(registry.list_installs())
-    hooks_enabled = [k for k, _, _ in HOOK_SPECS if config.hook_enabled(k)]
-    custom_hooks_enabled = [hk.id for hk in config.custom_hooks if hk.enabled]
-    saved_logs = list_retained_logs(paths)
-    summary = {
-        "version": __version__,
-        "config_file": str(paths.config_file),
-        "db_file": str(paths.db_file),
-        "bin_dir": str(paths.bin_dir),
-        "bin_dir_on_path": on_path,
-        "missing_manager_paths": missing_mgr_paths,
-        "apps_dir": str(paths.apps_dir),
-        "prompt_on_tie": config.prompt_on_tie,
-        "verify_before_update": config.verify_before_update,
-        "auto_add_path": config.auto_add_path,
-        "auto_update": config.auto_update,
-        "retain_logs": config.retain_logs,
-        "logs_dir": str(paths.logs_dir),
-        "saved_logs_count": len(saved_logs),
-        "hooks_enabled": hooks_enabled,
-        "custom_hooks_enabled": custom_hooks_enabled,
-        "hooks_model": config.hooks_model,
-        "offer_containers": config.offer_containers,
-        "preferred_container_runtime": config.preferred_container_runtime,
-        "enabled_managers": [m.name for m in mgrs if m.enabled],
-        "tracked_installs": tracked_count,
-        "ai_auth": auth,
-    }
-    if args.json:
-        print_json(summary)
-        return 0
-    print(bold(f"orbo {__version__} doctor:"))
-    print(f"  Config:            {paths.config_file}")
-    print(f"  Registry DB:       {paths.db_file} ({tracked_count} tracked)")
-    print(f"  Bin dir:           {paths.bin_dir} ({green('on PATH') if on_path else yellow('NOT on PATH')})")
-    if missing_mgr_paths:
-        print(f"  Missing tool PATH: {yellow(', '.join(missing_mgr_paths))} (run `orbo path --ensure`)")
-    print(f"  Apps dir:          {paths.apps_dir}")
-    print(f"  Prompt on tie:     {'on' if config.prompt_on_tie else 'off'} (policy={config.on_tie})")
-    print(f"  Verify pre-update: {'on' if config.verify_before_update else 'off'}")
-    print(f"  Auto-add PATH:     {'on' if config.auto_add_path else 'off'}")
-    print(f"  Auto-update:       {'on' if config.auto_update else 'off'}")
-    print(f"  Retain logs:       {'on' if config.retain_logs else 'off'} ({len(saved_logs)} saved in {paths.logs_dir})")
-    h_desc = f"{len(hooks_enabled)}/{len(HOOK_SPECS)} ({', '.join(hooks_enabled)})" if hooks_enabled else f"0/{len(HOOK_SPECS)} (off by default)"
-    if config.custom_hooks:
-        h_desc += f" + {len(custom_hooks_enabled)}/{len(config.custom_hooks)} custom"
-    print(f"  Hooks:             {h_desc} | model={config.hooks_model}")
-    cstate = f"on ({config.preferred_container_runtime})" if config.offer_containers else "off (opt-in)"
-    print(f"  Containers:        {cstate}")
-    print(f"  Enabled managers:  {enabled_count} ({', '.join(summary['enabled_managers'])})")
-    ai_state = green(f"{auth['active_mode']} ({auth['active_source']})") if auth["configured"] else yellow("not configured")
-    print(f"  AI (ask) auth:     {ai_state} | model={auth['default_model']}")
-    return 0
-
-
-def _cmd_debug(args: argparse.Namespace) -> int:
-    paths, config, registry = _load_runtime()
-
-    if args.interactive:
-        if not is_interactive():
-            print(f"{red('[FAILED]')} Interactive debug menu requires a terminal.")
-            print("  Suggestion: Run `orbo debug [problem]`, `orbo debug --list-logs`, or `orbo debug --show`.")
-            return 1
-        run_interactive_debug_menu(paths, config, registry=registry)
-        return 0
-
-    if args.clear_logs:
-        removed = clear_retained_logs(paths)
-        if args.json:
-            print_json({"ok": True, "removed": removed})
-        else:
-            print(f"{green('[OK]')} Cleared {removed} saved log file(s).")
-        return 0
-
-    if args.list_logs:
-        logs = list_retained_logs(paths)
-        if args.json:
-            print_json({"retain_logs": config.retain_logs, "logs_dir": str(paths.logs_dir), "logs": logs})
-        else:
-            print(format_retained_logs(logs, retain_enabled=config.retain_logs, logs_dir=str(paths.logs_dir)))
-        return 0
-
-    if args.show is not None:
-        target_path: Path | None
-        if args.show == "__latest__":
-            target_path = latest_debug_log_path(paths, prefer_failure=False)
-        else:
-            cand = Path(args.show).expanduser()
-            target_path = cand if cand.is_file() else (paths.logs_dir / args.show)
-            if not target_path.is_file() and args.show == paths.last_failure_log.name:
-                target_path = paths.last_failure_log
-        if target_path is None or not target_path.is_file():
-            if args.json:
-                print_json({"ok": False, "reason": "No matching log file found."})
-            else:
-                print(f"{yellow('[WARN]')} No matching log file found. Enable full log retention with `orbo config set retain_logs on`.")
-            return 1
-        content = read_log_tail(target_path, max_chars=32000)
-        if args.json:
-            print_json({"ok": True, "log_path": str(target_path), "content": content})
-        else:
-            print(bold(f"--- {target_path} ---"))
-            print(content)
-        return 0
-
-    problem = " ".join(args.problem).strip()
-    log_path = Path(args.log).expanduser() if args.log else None
-    result = debug_with_gemini(
-        problem,
-        paths,
-        config,
-        registry=registry,
-        log_path=log_path,
-        model_override=args.model,
-    )
-    if args.json:
-        print_json(result.to_dict())
-    else:
-        print(format_debug_result(result))
-    return 0 if result.ok else 1
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="orbo",
-        description="Install any installable filetype or URL with `orbo <path|url>`, verify integrity, bulk/single update, debug with Gemini, and ask Gemini for software recommendations.",
+        description="Install any installable filetype or URL with `orbo <path|url>`, verify integrity, bulk/single update, rollback, export/import, debug with Gemini, and ask Gemini for software recommendations.",
     )
     parser.add_argument("--version", action="version", version=f"orbo {__version__}")
     sub = parser.add_subparsers(dest="command")
@@ -2780,7 +1517,7 @@ def build_parser() -> argparse.ArgumentParser:
     cfg_sub.add_parser("reset", help="Reset config to defaults.")
     p_cfg.set_defaults(func=_cmd_config)
 
-    # list / info / remove / path / doctor
+    # list / hooks / info / remove / path / doctor / debug
     p_ls = sub.add_parser("list", aliases=["ls"], help="List tracked installations (or all system packages & Gemini audits when hooks/flags enabled).")
     p_ls.add_argument("--system", "--all-sources", dest="system", action="store_true", help="Gather installed packages across all system/ecosystem sources (apt, snap, flatpak, uv, npm, cargo, etc.).")
     p_ls.add_argument("--audit", action="store_true", help="Run Gemini Lite 1-5 trustworthiness & install-method rating on listed packages.")
@@ -2792,7 +1529,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--json", action="store_true")
     p_ls.set_defaults(func=_cmd_list)
 
-    # hooks (interactive config & management for optional Gemini Lite, system-list & custom hooks)
     p_hk = sub.add_parser("hooks", aliases=["hook"], help="Configure optional Gemini Lite, system-inventory & custom hooks (all disabled by default; interactive when bare).")
     hk_sub = p_hk.add_subparsers(dest="h_action", required=False)
     hk_sub.add_parser("setup", aliases=["interactive", "config"], help="Open interactive hooks configuration menu.")
@@ -2834,11 +1570,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_path.add_argument("--dry-run", action="store_true")
     p_path.set_defaults(func=_cmd_path)
 
-    p_doc = sub.add_parser("doctor", help="Inspect orbo environment, managers, PATH, logs, and auth status.")
+    p_doc = sub.add_parser("doctor", help="Inspect orbo environment, managers, PATH, logs, auth, and optionally apply local repairs.")
+    p_doc.add_argument("--fix", action="store_true", help="Run safe local repairs (dangling symlinks, missing PATH/shell hooks, Flathub) without AI hooks.")
+    p_doc.add_argument("--dry-run", action="store_true", help="Preview local doctor repairs without modifying the system.")
+    p_doc.add_argument("-y", "--yes", "--no-prompt", dest="yes", action="store_true", help="Apply safe local repairs without prompting.")
+    p_doc.add_argument("--no-sudo", action="store_true", help="Do not invoke sudo during repairs.")
     p_doc.add_argument("--json", action="store_true")
     p_doc.set_defaults(func=_cmd_doctor)
 
-    # debug (Debug with Gemini & inspect/manage retained logs)
     p_dbg = sub.add_parser("debug", help="Diagnose install/update logs or errors with Gemini and manage retained debug logs.")
     p_dbg.add_argument("problem", nargs="*", help="Optional error description or question for Gemini (defaults to diagnosing latest log).")
     p_dbg.add_argument("--log", help="Path to a specific log file to analyze with Gemini.")
@@ -2849,6 +1588,55 @@ def build_parser() -> argparse.ArgumentParser:
     p_dbg.add_argument("-i", "--interactive", action="store_true", help="Open interactive Debug with Gemini & log retention menu.")
     p_dbg.add_argument("--json", action="store_true")
     p_dbg.set_defaults(func=_cmd_debug)
+
+    # history
+    p_hist = sub.add_parser("history", help="Show update, rollback, and verification history from the registry.")
+    p_hist.add_argument("query", nargs="*", help="Optional program name/ID to filter history.")
+    p_hist.add_argument("--limit", type=int, default=20, help="Maximum entries per section (default: 20).")
+    p_hist.add_argument("--updates-only", action="store_true", help="Show only update and rollback events.")
+    p_hist.add_argument("--verifications-only", action="store_true", help="Show only integrity verification events.")
+    p_hist.add_argument("--json", action="store_true")
+    p_hist.set_defaults(func=_cmd_history)
+
+    # rollback
+    p_rb = sub.add_parser("rollback", help="List or restore automatic rollback snapshots for local/managed installations.")
+    p_rb.add_argument("query", nargs="*", help="Optional program name/ID to roll back or filter snapshots.")
+    p_rb.add_argument("--list", action="store_true", help="List stored rollback snapshots.")
+    p_rb.add_argument("--snapshot", help="Restore a specific snapshot ID.")
+    p_rb.add_argument("-i", "--select", "--interactive", dest="select", action="store_true", help="Interactively choose a snapshot to restore.")
+    p_rb.add_argument("-y", "--yes", "--no-prompt", dest="yes", action="store_true", help="Skip confirmation prompt when restoring.")
+    p_rb.add_argument("--dry-run", action="store_true", help="Preview rollback without modifying files.")
+    p_rb.add_argument("--json", action="store_true")
+    p_rb.set_defaults(func=_cmd_rollback)
+
+    # export / import
+    p_exp = sub.add_parser("export", help="Export tracked installations to a portable JSON lockfile/bundle.")
+    p_exp.add_argument("file", nargs="?", help="Optional output JSON path (defaults to stdout).")
+    p_exp.add_argument("-o", "--output", help="Output JSON path.")
+    p_exp.add_argument("--no-managers", action="store_true", help="Omit enabled_managers list from bundle.")
+    p_exp.add_argument("--json", action="store_true")
+    p_exp.set_defaults(func=_cmd_export)
+
+    p_imp = sub.add_parser("import", help="Install packages from an exported orbo JSON bundle.")
+    p_imp.add_argument("file", help="Path to exported JSON bundle file.")
+    p_imp.add_argument("--dry-run", action="store_true", help="Preview imported installs without modifying the system.")
+    p_imp.add_argument("-y", "--yes", "--no-prompt", dest="yes", action="store_true", help="Confirm bundle import in non-interactive mode.")
+    p_imp.add_argument("--force", action="store_true", help="Reinstall packages that are already tracked.")
+    p_imp.add_argument("--prefer", "--via", dest="prefer", help="Override package manager/installer route for imported entries.")
+    p_imp.add_argument("--pin-versions", action="store_true", help="Attempt to install exact versions recorded in the bundle.")
+    p_imp.add_argument("--no-sudo", action="store_true", help="Do not invoke sudo during import.")
+    p_imp.add_argument("--allow-scripts", action="store_true", help="Permit shell script entries during import.")
+    p_imp.add_argument("--allow-http", action="store_true", help="Allow insecure http:// URLs in the bundle.")
+    p_imp.add_argument("--offline", action="store_true", help="Skip network route resolution during import.")
+    p_imp.add_argument("--json", action="store_true")
+    p_imp.set_defaults(func=_cmd_import)
+
+    # completions
+    p_comp = sub.add_parser("completions", help="Generate or install shell completions (`bash`, `zsh`, `fish`).")
+    p_comp.add_argument("shell", choices=("bash", "zsh", "fish"), help="Target shell.")
+    p_comp.add_argument("--install", action="store_true", help="Install completion script to the standard user directory.")
+    p_comp.add_argument("--dry-run", action="store_true", help="Preview installation path without writing.")
+    p_comp.set_defaults(func=lambda a: _cmd_completions(a, build_parser))
 
     # containers (optional Podman / Docker / Kubernetes support)
     p_cnt = sub.add_parser("containers", aliases=["container"], help="Optional container build/deploy support (Podman, Docker, Kubernetes).")
@@ -2879,13 +1667,14 @@ def _looks_like_direct_install(argv: list[str]) -> bool:
     """Return True if argv should be rewritten to `install ...` for `orbo <path|url>`."""
     if not argv:
         return False
-    # Inspect the first non-flag token (skipping flag values for value-taking flags)
     value_flags = {"--name", "--prefer", "--via", "--on-tie", "--bin-dir", "--apps-dir", "--tag", "--namespace", "--context"}
     idx = 0
     while idx < len(argv):
         tok = argv[idx]
         if tok in {"-h", "--help", "--version"}:
             return False
+        if tok == "--":
+            return True
         if tok in value_flags:
             idx += 2
             continue

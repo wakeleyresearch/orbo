@@ -9,6 +9,10 @@ import unittest
 from pathlib import Path
 
 PROJECT_SRC = str(Path(__file__).resolve().parents[1] / "src")
+if PROJECT_SRC not in sys.path:
+    sys.path.insert(0, PROJECT_SRC)
+
+from orbo import __version__
 
 
 class TestCliEndToEnd(unittest.TestCase):
@@ -119,7 +123,8 @@ class TestCliEndToEnd(unittest.TestCase):
         # 1. Version check
         ver = self.run_cli("--version")
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("orbo 2.0.1", ver.stdout)
+        self.assertEqual(__version__, "2.1.1")
+        self.assertIn(f"orbo {__version__}", ver.stdout)
 
         # 2. Enable retain_logs via config and verify in doctor --json
         self.assertEqual(self.run_cli("config", "set", "retain_logs", "on").returncode, 0)

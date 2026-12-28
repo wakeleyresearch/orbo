@@ -178,7 +178,7 @@ def _verify_package_manager(record: TrackedInstall, findings: list[IntegrityFind
     has_missing = False
 
     if mgr == "apt" and shutil.which("dpkg"):
-        status_proc = subprocess.run(["dpkg-query", "-W", "-f=${Status}", pkg], check=False, capture_output=True, text=True, timeout=10)
+        status_proc = subprocess.run(["dpkg-query", "-W", "-f=${Status}", "--", pkg], check=False, capture_output=True, text=True, timeout=10)
         if status_proc.returncode != 0 or "installed" not in status_proc.stdout.lower():
             has_missing = True
             findings.append(
@@ -191,7 +191,7 @@ def _verify_package_manager(record: TrackedInstall, findings: list[IntegrityFind
                 )
             )
             return has_missing
-        ver_proc = subprocess.run(["dpkg", "-V", pkg], check=False, capture_output=True, text=True, timeout=15)
+        ver_proc = subprocess.run(["dpkg", "-V", "--", pkg], check=False, capture_output=True, text=True, timeout=15)
         # dpkg -V outputs lines for changed files (empty stdout means intact)
         lines = [ln.strip() for ln in ver_proc.stdout.splitlines() if ln.strip()]
         # Ignore config files marked with 'c' unless binary files changed

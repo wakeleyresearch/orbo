@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from typing import Any
+from typing import Any, TextIO
 
 from .ai import AskResult
 from .models import (
@@ -19,14 +19,15 @@ from .models import (
 )
 
 
-def _use_color() -> bool:
+def _use_color(out: TextIO | None = None) -> bool:
     if os.environ.get("NO_COLOR"):
         return False
-    return sys.stdout.isatty()
+    target = out if out is not None else sys.stdout
+    return bool(getattr(target, "isatty", lambda: False)())
 
 
-def _paint(text: str, code: str) -> str:
-    if not _use_color():
+def _paint(text: str, code: str, out: TextIO | None = None) -> str:
+    if not _use_color(out):
         return text
     return f"\033[{code}m{text}\033[0m"
 
@@ -59,7 +60,8 @@ def format_install_result(result: InstallResult) -> str:
     lines: list[str] = []
     if result.ok:
         prefix = yellow("[DRY-RUN]") if result.dry_run else green("[OK]")
-        lines.append(f"{prefix} {result.message}")
+        msg = result.message.removeprefix("[dry-run] ") if result.dry_run else result.message
+        lines.append(f"{prefix} {msg}")
         if result.chosen_route:
             lines.append(f"  Route:   {result.chosen_route.label} (score {result.chosen_route.score})")
         if result.install_id:
@@ -119,7 +121,11 @@ def format_update_results(items: list[UpdateItem], match_note: str | None = None
         lines.append("No tracked installations to update.")
         return "\n".join(lines)
     for item in items:
-        if item.status == "updated":
+        msg = item.message
+        if msg.startswith("[dry-run] "):
+            badge = yellow("[DRY-RUN]")
+            msg = msg.removeprefix("[dry-run] ")
+        elif item.status == "updated":
             badge = green("[UPDATED]")
         elif item.status == "up_to_date":
             badge = cyan("[UP-TO-DATE]")
@@ -130,7 +136,7 @@ def format_update_results(items: list[UpdateItem], match_note: str | None = None
         else:
             badge = red("[FAILED]")
         ver = f" (verify: {item.verification_status})" if item.verification_status else ""
-        lines.append(f"{badge} {bold(item.name)} [{item.manager}]{ver}: {item.message}")
+        lines.append(f"{badge} {bold(item.name)} [{item.manager}]{ver}: {msg}")
         if item.reason:
             lines.append(f"  Reason:     {item.reason}")
         if item.suggestion:
@@ -584,4 +590,103 @@ def format_retained_logs(logs: list[dict[str, Any]], *, retain_enabled: bool, lo
         tag = yellow("[last failure]") if entry.get("kind") == "last_failure" else cyan("[retained]")
         lines.append(f"    {idx}. {bold(str(entry['name']))} {tag}  ({entry['size']} bytes, {entry['mtime']})")
     lines.append("\n  Diagnose with Gemini: `orbo debug`  |  View locally: `orbo debug --show`")
+    return "\n".join(lines)
+
+
+def format_history(
+    history: dict[str, list[dict[str, Any]]],
+    *,
+    target_label: str | None = None,
+) -> str:
+    """Format update and verification history records."""
+    updates = history.get("updates") or []
+    verifications = history.get("verifications") or []
+    header = f"History for '{target_label}':" if target_label else "orbo update & verification history:"
+    lines = [bold(header)]
+    if not updates and not verifications:
+        lines.append("  No history entries recorded yet.")
+        return "\n".join(lines)
+
+    if updates:
+        lines.append(bold(f"\n  Updates & rollbacks ({len(updates)}):"))
+        for entry in updates:
+            status = str(entry.get("status") or "")
+            if status == "updated":
+                badge = green("[UPDATED]")
+            elif status == "rolled_back":
+                badge = cyan("[ROLLED-BACK]")
+            elif status == "up_to_date":
+                badge = cyan("[UP-TO-DATE]")
+            elif status == "skipped_integrity":
+                badge = red("[BLOCKED]")
+            elif status == "skipped_local":
+                badge = yellow("[SKIPPED]")
+            else:
+                badge = red("[FAILED]")
+            name = entry.get("name") or entry.get("install_id") or "-"
+            mgr = f" [{entry['manager']}]" if entry.get("manager") else ""
+            old_v = entry.get("old_version") or "?"
+            new_v = entry.get("new_version") or "?"
+            ver_part = f" ({old_v} -> {new_v})" if entry.get("old_version") or entry.get("new_version") else ""
+            ran_at = entry.get("ran_at") or ""
+            lines.append(f"    {badge} {bold(str(name))}{mgr}{ver_part}  {ran_at}")
+            if entry.get("message"):
+                lines.append(f"      {entry['message']}")
+
+    if verifications:
+        lines.append(bold(f"\n  Verifications ({len(verifications)}):"))
+        for entry in verifications:
+            status = str(entry.get("status") or "")
+            badge = green("[OK]") if status == "OK" else (yellow(f"[{status}]") if status == "WARN" else red(f"[{status}]"))
+            name = entry.get("name") or entry.get("install_id") or "-"
+            mgr = f" [{entry['manager']}]" if entry.get("manager") else ""
+            checked_at = entry.get("checked_at") or ""
+            lines.append(f"    {badge} {bold(str(name))}{mgr}  {checked_at}")
+    return "\n".join(lines)
+
+
+def format_backups(snapshots: list[Any]) -> str:
+    """Format stored rollback snapshots."""
+    if not snapshots:
+        return "No rollback snapshots stored yet. Backups are created automatically when local/managed installs are upgraded or overwritten."
+    lines = [bold(f"Stored rollback snapshots ({len(snapshots)}):")]
+    for idx, snap in enumerate(snapshots, start=1):
+        ver = snap.version or "?"
+        lines.append(
+            f"  {idx}. {bold(snap.name)} {cyan(f'v{ver}')} [{snap.manager}/{snap.install_kind}]  "
+            f"snapshot={snap.snapshot_id}  ({snap.created_at})"
+        )
+    lines.append("\n  Restore with: `orbo rollback <name>` (or `orbo rollback --snapshot <id>`).")
+    return "\n".join(lines)
+
+
+def format_bundle_import_result(summary: dict[str, Any]) -> str:
+    """Format summary of `orbo import` bundle installation."""
+    header = "orbo import preview (dry-run):" if summary.get("dry_run") else "orbo import summary:"
+    lines = [bold(header)]
+    for item in summary.get("results") or []:
+        st = item.get("status")
+        name = bold(str(item.get("name") or ""))
+        mgr = item.get("manager") or ""
+        mgr_tag = f" [{mgr}]" if mgr else ""
+        if st == "installed":
+            badge = green("[OK]")
+            lines.append(f"  {badge} {name}{mgr_tag}: {item.get('message', '')}")
+        elif st == "dry_run":
+            badge = yellow("[DRY-RUN]")
+            lines.append(f"  {badge} {name}{mgr_tag}: {item.get('message', '')}")
+        elif st == "skipped":
+            badge = cyan("[SKIPPED]")
+            lines.append(f"  {badge} {name}{mgr_tag}: {item.get('message', '')}")
+        else:
+            badge = red("[FAILED]")
+            lines.append(f"  {badge} {name}{mgr_tag}: {item.get('reason', 'failed')}")
+            if item.get("suggestion"):
+                lines.append(f"    Suggestion: {item['suggestion']}")
+    lines.append(
+        f"\n  Total: {summary.get('total', 0)}  "
+        f"Installed/planned: {green(str(summary.get('installed', 0)))}  "
+        f"Skipped: {cyan(str(summary.get('skipped', 0)))}  "
+        f"Failed: {red(str(summary.get('failed', 0)))}"
+    )
     return "\n".join(lines)

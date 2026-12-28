@@ -1,12 +1,28 @@
-# orbo (v2.0.1)
+# orbo (v2.1.1)
 
 [![CodeQL Advanced](https://github.com/wakeleyresearch/orbo/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/wakeleyresearch/orbo/actions/workflows/codeql.yml)
 
-Universal Linux CLI installer, package finder, group/individual & self updater, integrity verifier, optional container builder, and Gemini-powered software advisor, debugger & hook engine.
+Universal Linux CLI installer, package finder, group/individual & self updater, integrity verifier, rollback/history/bundle manager, optional container builder, and Gemini-powered software advisor, debugger & hook engine.
 
 Zero required runtime dependencies — built entirely on the Python 3.11+ standard library with interactive terminal UI menus (`orbo config`, `orbo self-install`, `orbo hooks`, `orbo debug -i`, `orbo managers`, `orbo auth`, `orbo containers`, `orbo get`, `orbo ask`).
 
 > **Public & clean by default — no secrets or install history are bundled.** All configuration starts from clean defaults (see [`config.example.json`](config.example.json)). API keys, OAuth tokens, logs, and package history are stored strictly locally at runtime under `$XDG_CONFIG_HOME/orbo/` (`chmod 0600`) and `$XDG_STATE_HOME/orbo/`.
+
+## What's New in Orbo v2.1.1
+
+- **CodeQL security hardening:** Refactored Google OAuth browser sign-in (`src/orbo/ai.py`, `src/orbo/cli_commands/manage.py`) to return static status codes mapped via `describe_signin_error()` so `orbo auth login` prints only static literals with zero clear-text logging of exceptions, paths, or sensitive OAuth data.
+- **Code quality cleanup:** Resolved all CodeQL empty-`except` and unused-import notices across `src/orbo/backups.py`, `src/orbo/net.py`, `src/orbo/search.py`, `src/orbo/tui.py`, `src/orbo/managers.py`, `src/orbo/updater.py`, and `src/orbo/security.py`.
+
+## What's New in Orbo v2.1.0
+
+- **Self-healing local diagnostics (`orbo doctor --fix`):** Always reports local repairable issues (dangling `orbo` symlinks, missing `PATH`/shell hooks, missing Flathub remote) in text and `--json` output, and repairs them safely with `--fix [--dry-run] [-y|--yes] [--no-sudo]` — no Gemini API key or AI hooks required.
+- **Automatic backup snapshots & rollback (`orbo rollback`):** Automatically snapshots local/managed installs (`AppImage`, binary, archive, extracted RPM, `.pyz`, venv `.whl`, and AppImage→archive migrations) into `~/.local/state/orbo/backups/` (keeping the 3 most recent per app) and restores them safely via `orbo rollback [query]`, `--list`, `--snapshot <id>`, and `--dry-run`.
+- **Update, rollback & verification history (`orbo history`):** Inspect recent updates, rollbacks, and integrity verification runs across all tracked installs or one matched app (`--limit`, `--updates-only`, `--verifications-only`, `--json`).
+- **Portable declarative bundles (`orbo export` / `orbo import`):** Export tracked installs into a portable `schema_version: 1` JSON lockfile/bundle (excluding secrets and machine-local paths) and replay them on another Linux host with progress/ETA, URL safety checks, and skip-installed defaults (`--dry-run`, `--force`, `--prefer`, `--pin-versions`, `--yes`).
+- **Dynamic shell completions (`orbo completions bash|zsh|fish`):** Introspects the CLI parser directly so completions stay in sync with every command and flag; prints to stdout or installs cleanly via `--install [--dry-run]`.
+- **Expanded official Linux vendor catalog + checksummed user catalog (`catalog.json`):** Built-in verified HTTPS/Flathub/Snap entries for Google Chrome (stable/beta/dev), VS Code, Brave, Signal, Discord, Slack, Spotify, Zoom, 1Password, Microsoft Edge, OBS Studio, MarkText, and Sublime Text (offline mode skips remote `.deb` URLs), plus optional SHA-256-verified `~/.config/orbo/catalog.json` (`catalog.json.sha256`).
+- **Search, CLI & progress UX improvements:** `orbo install <bare-name>` (including `--offline`) delegates cleanly to package search; multi-word phrases like `orbo get google chrome` stay unified while explicit delimiters (`/`, `,`, `;`) split multi-get; progress bar clears cleanly before prompts/`sudo`; duplicate `[dry-run]` prefixes eliminated; `orbo -- -file` direct-install support; `--name` warnings on multi-target runs; strict `tie_break_order` manager validation.
+- **Security & architecture hardening:** Redirect-hop URL validation and cross-host auth header stripping (`src/orbo/net.py`), tar/zip symlink-chain and hardlink-to-symlink blocking, `safe_remove_managed_dir` guards, shell-RC path validation for Homebrew/Nix hooks, CLI `--` option-injection guards, shared `sudo_prefix`/`run_captured_cmd`/color helpers, merged single/multi `orbo get` flow, and modular `cli_commands/` package (`cli.py` reduced from 3,036 to 1,706 lines).
 
 ## What's New in Orbo v2.0.1
 
@@ -70,8 +86,8 @@ uv tool install --editable . --force
 If downloading a release wheel:
 
 ```bash
-uv tool install ./orbo-2.0.1-py3-none-any.whl
-# or: pipx install ./orbo-2.0.1-py3-none-any.whl
+uv tool install ./orbo-2.1.1-py3-none-any.whl
+# or: pipx install ./orbo-2.1.1-py3-none-any.whl
 ```
 
 Verify your setup:
@@ -158,6 +174,44 @@ orbo verify                      # verify all tracked installs
 orbo verify myapp --remote       # cross-check upstream digests
 orbo verify --strict             # exit non-zero on WARN as well as FAIL/MISSING
 ```
+
+### Doctor self-repair, history & rollback
+
+```bash
+orbo doctor                      # check config, PATH, managers, logs, auth, and local repairable issues
+orbo doctor --fix --dry-run      # preview local repairs (no Gemini key or AI hooks needed)
+orbo doctor --fix --yes          # clean dangling symlinks, add missing PATH/shell hooks, configure Flathub
+
+orbo history                     # view recent updates, rollbacks, and integrity verification runs
+orbo history myapp --updates-only --limit 10
+orbo history --verifications-only --json
+
+orbo rollback --list             # list automatic backup snapshots (up to 3 most recent per app)
+orbo rollback myapp --dry-run    # preview rollback
+orbo rollback myapp --yes        # restore previous version and record rollback in history
+orbo rollback --snapshot <id>    # restore a specific snapshot ID
+```
+
+### Export & import portable bundles
+
+```bash
+orbo export -o orbo-bundle.json            # portable schema_version: 1 bundle (no secrets or local-only paths)
+orbo export                                # print bundle JSON to stdout
+orbo import orbo-bundle.json --dry-run     # preview installs (skips already-tracked entries by default)
+orbo import orbo-bundle.json --yes         # install missing packages from the bundle
+orbo import orbo-bundle.json --force --pin-versions --prefer flatpak --yes
+```
+
+### Shell completions & optional user catalog
+
+```bash
+orbo completions bash                      # print bash completion script to stdout
+orbo completions bash --install            # install to ~/.local/share/bash-completion/completions/orbo
+orbo completions zsh --install             # install to ~/.local/share/zsh/site-functions/_orbo
+orbo completions fish --install            # install to ~/.config/fish/completions/orbo.fish
+```
+
+To extend the built-in official vendor catalog locally, place a JSON file at `~/.config/orbo/catalog.json` alongside a matching SHA-256 checksum file `~/.config/orbo/catalog.json.sha256` (all URLs must use `https://`; files missing or failing the SHA-256 check are ignored with a warning).
 
 ### Ask Gemini (`orbo ask`)
 
@@ -274,10 +328,10 @@ See [`config.example.json`](config.example.json). Key defaults:
 
 State and config locations (overrideable with `ORBO_CONFIG_DIR`, `ORBO_DATA_DIR`, `ORBO_STATE_DIR`, `ORBO_CACHE_DIR`, `ORBO_BIN_DIR`, `ORBO_APPS_DIR`, `ORBO_APPLICATIONS_DIR`):
 
-- Config & auth: `~/.config/orbo/` (`config.json`, `credentials.json`, `oauth_token.json` — mode `0600`)
+- Config & auth: `~/.config/orbo/` (`config.json`, `credentials.json`, `oauth_token.json` — mode `0600`, plus optional checksummed `catalog.json` + `catalog.json.sha256`)
 - Managed apps/venvs: `~/.local/share/orbo/` and `~/Applications/`
 - Desktop launchers (KDE/GNOME/XDG): `~/.local/share/applications/`
-- Registry database & logs: `~/.local/state/orbo/orbo.db`, `~/.local/state/orbo/last_failure.log`, `~/.local/state/orbo/logs/`
+- Registry database, backups & logs: `~/.local/state/orbo/orbo.db`, `~/.local/state/orbo/backups/`, `~/.local/state/orbo/last_failure.log`, `~/.local/state/orbo/logs/`
 - Download/search cache: `~/.cache/orbo/`
 
 ## Development & Tests

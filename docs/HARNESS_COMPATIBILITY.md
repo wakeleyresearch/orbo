@@ -18,7 +18,7 @@ Machine-readable matrix: [`tests/fixtures/harness_compatibility.json`](../tests/
 
 ## Subprocess Contract for External Harnesses
 
-- Pass `--json` only to subcommands that list it in their help; supported commands suppress ANSI color/progress bars on `stderr` and emit JSON on `stdout`.
+- Pass `--json` only to subcommands that list it in their help. Supported commands generally emit JSON on `stdout` and suppress ANSI color/progress bars on `stderr`, but failures can produce plain text instead. Check the exit status and handle non-JSON output rather than assuming it can always be decoded; for example, `orbo info missing-package --json` can print a plain-text error and exit `1`.
 - Hooks JSON output is supported only by `hooks status` and `hooks create`; `create` also has `add` and `new` aliases, and `hook` is an alias for `hooks`.
 - Flags such as `--dry-run`, `--yes`, `--no-prompt`, and `--no-hooks` are also subcommand-specific. Check each subcommand's `--help` for its supported options.
 - Expect non-zero exit codes whenever confirmation is required in non-interactive mode (e.g., `orbo get <pkg>` without `--yes` exits `1` with `"needs_confirmation": true`).

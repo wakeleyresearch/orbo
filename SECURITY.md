@@ -6,8 +6,8 @@ Security fixes are released for the current major line on `main`.
 
 | Version | Supported | Notes |
 | --- | --- | --- |
-| `2.0.x` | Yes | Current release line (`main`, latest tag [v2.0.1](https://github.com/wakeleyresearch/orbo/releases/tag/v2.0.1)) |
-| `1.0.x` | No | Legacy baseline branch (`v1.0.0`); upgrade to `2.0.x` |
+| `2.x` | Yes | Current major line (`main` declares version `2.1.1`); upgrade to the latest `2.x` release |
+| `1.0.x` | No | Legacy baseline branch (`v1.0.0`); upgrade to the latest `2.x` release |
 | `< 1.0` | No | Superseded pre-release (`v0.1.0`) |
 
 ## Reporting a Vulnerability
@@ -22,7 +22,7 @@ Do **not** open a public GitHub issue for security vulnerabilities.
 
 - **Initial acknowledgement:** within 72 hours.
 - **Triage & assessment:** within 7 days (severity, affected versions, and whether a fix is planned).
-- **Remediation & disclosure:** coordinated fix and release advisory on `2.0.x`, crediting reporters who wish to be acknowledged.
+- **Remediation & disclosure:** coordinated fix and release advisory on the current `2.x` major line, crediting reporters who wish to be acknowledged.
 
 ## Security Design & Guarantees
 
